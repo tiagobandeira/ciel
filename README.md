@@ -139,6 +139,8 @@ interface padrão quando o Textual não está instalado.
 **TUI** — três painéis em tempo real (sidebar com sessões, chat com Markdown e
 painel de modelo/tokens/CPU). Roda os mesmos agentes, tools e histórico da CLI.
 
+![Ciel TUI](docs/assets/screenshot_tui.png)
+
 **Server web** — o site simples (`/`) tem chat, sessões, tasks e fontes com
 login próprio, mais um **visualizador de arquivos** que abre ao lado do chat o
 que o agente gerou (html rodando, markdown, imagem, pdf, texto) — divisória
@@ -150,6 +152,8 @@ padrão escuta só a máquina local:
 python server.py            # http://127.0.0.1:5000
 python server.py --lan      # rede local, sem HTTPS — use só em rede confiável
 ```
+
+![Ciel Local Server](docs/assets/screenshot_server.png)
 
 **Bot WhatsApp** — pareia um número via QR e responde mensagens em tempo real;
 o MCP de WhatsApp permite enviar mensagens pontuais dentro de qualquer task.
