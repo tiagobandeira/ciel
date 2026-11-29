@@ -11,8 +11,19 @@
   "max_response_chars":    8000,
   "max_tokens": 16384,
 
+  "_max_tokens_per_session": "Cota do modelo secundário por sessão, em tokens de entrada (1M = guarda de custo, não corte curto). Substitui o legado max_chars_per_session.",
+  "max_tokens_per_session": 1000000,
+
   "_tarefas": "Teto de steps de uma task (sem max_steps próprio): 12 local / 15 nuvem. Editável em Ajustes → consumo.",
   "tarefas": { "max_steps": 12, "max_steps_nuvem": 15 },
+
+  "_contexto": "Teto de contexto por chamada, em tokens (é teto, não mínimo: o modelo usa o que precisar). `por_modelo` vence o perfil, por nome exato ou família. `cota_sessao_tokens` é o acumulado de entrada da sessão — é o que bloqueia o próximo turno. Editável em Ajustes → consumo.",
+  "contexto": {
+    "teto_tokens":        { "local": 100000, "nuvem": 128000 },
+    "por_modelo":         { "gemma4:cloud": 64000 },
+    "cota_sessao_tokens": { "local": 1000000, "nuvem": 2000000 },
+    "avisos":             [0.8, 0.95]
+  },
 
   "_perfil": "local = orquestrador/worker no Ollama (padrão, comportamento atual). nuvem = usa o provider secundário também como orquestrador/worker; sem provider configurado, cai no local. Planejador/revisor/reporter usam o secundário quando existir, nos dois perfis. (build/cloud são aliases antigos de nuvem.)",
   "perfil": "local",
