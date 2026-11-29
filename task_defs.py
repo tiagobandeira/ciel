@@ -33,6 +33,12 @@ import re
 from pathlib import Path
 
 TASKS_DIR_DEFAULT = Path("tasks")
+CONFIG_PATH_DEFAULT = Path(__file__).resolve().parent / "ciel_config.json"
+
+# Tetos globais de steps de uma task. Sobrescrevíveis no `ciel_config.json`
+# (bloco `tarefas`) e, por task, pelo campo `max_steps:` do arquivo .md.
+MAX_STEPS_TASK_DEFAULT = 12
+MAX_STEPS_TASK_NUVEM_DEFAULT = 15
 
 # chaves sempre presentes no dict — o runner novo usa .get(),
 # e o formato antigo continua funcionando sem nenhuma mudança.
@@ -189,6 +195,37 @@ def parse_task_text(text: str) -> dict | None:
     }
 
 
+def max_steps_padrao(perfil: str | None = None,
+                     caminho: Path | str | None = None) -> int:
+    """
+    Teto global de steps de uma task, lido do `ciel_config.json`.
+
+    Precedência: `tarefas.max_steps_nuvem` / `tarefas.max_steps` (conforme o
+    perfil) > default do módulo. Uma task pode sobrescrever com `max_steps:`.
+    """
+    alvo = Path(caminho) if caminho else CONFIG_PATH_DEFAULT
+    try:
+        dados = json.loads(alvo.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        dados = {}
+    bloco = dados.get("tarefas") if isinstance(dados, dict) else None
+    if not isinstance(bloco, dict):
+        bloco = {}
+
+    nuvem = str(perfil or "").strip().lower() in ("nuvem", "cloud", "build")
+    chave  = "max_steps_nuvem" if nuvem else "max_steps"
+    padrao = (MAX_STEPS_TASK_NUVEM_DEFAULT if nuvem
+              else MAX_STEPS_TASK_DEFAULT)
+    for tentativa in ([chave, "max_steps"] if nuvem else [chave]):
+        try:
+            valor = int(bloco.get(tentativa))
+        except (TypeError, ValueError):
+            continue
+        if 0 < valor <= 50:
+            return valor
+    return padrao
+
+
 def load_task(path: Path) -> dict | None:
     """
     Lê um arquivo .md de task e retorna dict com:
@@ -278,8 +315,12 @@ def build_task_prompt(task: dict) -> str:
 
 __all__ = [
     "TASKS_DIR_DEFAULT",
+    "CONFIG_PATH_DEFAULT",
+    "MAX_STEPS_TASK_DEFAULT",
+    "MAX_STEPS_TASK_NUVEM_DEFAULT",
     "TASK_KEYS",
     "parse_task_text",
+    "max_steps_padrao",
     "load_task",
     "load_tasks",
     "find_tasks",

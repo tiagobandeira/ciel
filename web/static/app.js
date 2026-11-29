@@ -83,7 +83,10 @@ async function api(url, opts = {}) {
   const r = await fetch(url, { credentials: 'include', ...opts });
   if (!r.ok) {
     const err = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
-    throw new Error(err.error || `HTTP ${r.status}`);
+    const e = new Error(err.error || `HTTP ${r.status}`);
+    // preserva o corpo: 429 de cota traz `limite` para o aviso no chat
+    e.payload = err;
+    throw e;
   }
   return r.json();
 }
@@ -351,6 +354,32 @@ function addSysMsg(text) {
   scrollBottom();
 }
 
+/* Aviso de limite (steps/tokens/contexto/cota) com atalho para os ajustes.
+   Antes o turno que batia no limite voltava como resposta normal (ou, no caso
+   de contexto do provedor, como "Ollama não está respondendo") e o usuário
+   ficava sem saber o que aconteceu nem onde aumentar. */
+function addLimitNotice(limite, texto) {
+  if (!limite) return;
+  const div = document.createElement('div');
+  div.className = 'msg sys limit-notice';
+  const numeros = limite.teto
+    ? ` · <b>${esc(fmtCheio(limite.usado ?? 0))}</b> de <b>${esc(fmtCheio(limite.teto))}</b>`
+    : '';
+  const detalhe = texto || limite.detalhe || 'limite atingido';
+  const config  = limite.config
+    ? ` <code>${esc(limite.config)}</code>`
+    : '';
+  div.innerHTML = `
+    <div class="msg-bubble limit-bubble">
+      <div class="limit-titulo">⚠ limite atingido${numeros}</div>
+      <div class="limit-texto">${esc(detalhe)}${config ? ` · ajuste: ${config}` : ''}</div>
+      <button class="rp-btn limit-btn"
+              onclick="openSettings();settingsTab('consumo')">abrir ajustes → consumo</button>
+    </div>`;
+  messagesEl().appendChild(div);
+  scrollBottom();
+}
+
 function addUserMsg(text, fileInfo = null) {
   const div = document.createElement('div');
   div.className = 'msg user';
@@ -484,7 +513,10 @@ function initEventos() {
         ? 'limite definido por você'
         : 'limite do provedor';
       const extra = m.subtipo ? ` (${m.subtipo})` : '';
-      addSysMsg(`⚠ ${quem}${extra}: ${m.detalhe || ''}`);
+      addLimitNotice(
+        { ...m, config: m.origem === 'usuario' ? 'max_tokens_per_session' : '' },
+        `${quem}${extra}: ${m.detalhe || ''}`,
+      );
       return;
     }
     if (m && m.tipo === 'cota') {
@@ -840,7 +872,13 @@ window.sendMessage = async () => {
     }
 
     const role = data.status === 'needs_tool' ? 'warn' : 'agent';
-    addAgentMsg(data.reply || data.error || '?', role, data.arquivos || []);
+    if (data.limite) {
+      // limite tem cartão próprio (com atalho para Ajustes → consumo); a
+      // resposta do agente nesse caso é só a mensagem do limite
+      addLimitNotice(data.limite, data.reply);
+    } else {
+      addAgentMsg(data.reply || data.error || '?', role, data.arquivos || []);
+    }
 
     // o agente gerou arquivo: abre a prévia do principal (se o "auto" estiver on)
     if (window.Preview && Array.isArray(data.arquivos) && data.arquivos.length) {
@@ -874,9 +912,14 @@ window.sendMessage = async () => {
     if (temTrace && window.CielTrace && !turnosFechados.has(turno)) {
       CielTrace.falhar(turno, ocupado ? 'o servidor já está em outro turno' : e.message);
     }
-    addSysMsg(ocupado
-      ? 'já existe um turno em execução — aguarde ele terminar'
-      : `erro: ${e.message}`);
+    const limite = !ocupado && e.payload ? e.payload.limite : null;
+    if (limite) {
+      addLimitNotice(limite, e.message);
+    } else {
+      addSysMsg(ocupado
+        ? 'já existe um turno em execução — aguarde ele terminar'
+        : `erro: ${e.message}`);
+    }
   }
 
   // se a resposta final chegou sem o turno_fim do SSE, encerra a pergunta
@@ -2208,6 +2251,14 @@ async function renderSettingsConsumo() {
       : 0;
     const linha = (k, v) => `
       <div class="sett-info-row"><span>${esc(k)}</span><code>${esc(v)}</code></div>`;
+    const lim = d.limites || {};
+    const editavel = (rotulo, chave, valor) => `
+      <div class="sett-edit-row">
+        <span>${esc(rotulo)}</span>
+        <input id="cfg-${chave}" type="number" inputmode="numeric"
+               value="${esc(String(valor ?? ''))}">
+        <button class="rp-btn sett-save" onclick="salvarLimite('${chave}')">salvar</button>
+      </div>`;
     const limite = d.limite ? `
       <div class="sett-limit ${esc(d.limite.origem || '')}">
         <b>⚠ último limite: ${d.limite.origem === 'usuario' ? 'definido por você' : 'do provedor'}</b>
@@ -2230,6 +2281,14 @@ async function renderSettingsConsumo() {
         ${linha('prévia do anexo', `${fmt(d.contexto.anexo.previa_chars)} chars`)}
       </div>
       <div class="sett-divider"></div>
+      <div class="sett-label">limites (editáveis)</div>
+      <div class="sett-info sett-edit">
+        ${editavel('teto local', 'teto_local', lim.teto_local)}
+        ${editavel('teto nuvem', 'teto_nuvem', lim.teto_nuvem)}
+        ${editavel('steps de task', 'max_steps', lim.max_steps)}
+        ${editavel('steps de task (nuvem)', 'max_steps_nuvem', lim.max_steps_nuvem)}
+      </div>
+      <div class="sett-divider"></div>
       <div class="sett-label">sessão #${esc(d.sessao.id ?? '—')}</div>
       <div class="sett-info">
         ${linha('tokens ↑', fmt(d.sessao.tokens_in))}
@@ -2248,6 +2307,29 @@ async function renderSettingsConsumo() {
     alvo.innerHTML = `<div class="panel-empty">erro ao carregar: ${esc(e.message)}</div>`;
   }
 }
+
+/* Salva um dos limites editáveis (teto local/nuvem ou steps de task). */
+window.salvarLimite = async (chave) => {
+  const el = document.getElementById('cfg-' + chave);
+  if (!el) return;
+  const valor = Number(el.value);
+  if (!Number.isFinite(valor) || valor <= 0) {
+    addSysMsg('valor inválido — use um número maior que zero.');
+    return;
+  }
+  try {
+    const r = await api('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ [chave]: valor }),
+    });
+    if (_settings && r.limites) _settings.limites = r.limites;
+    addSysMsg(`limite atualizado: ${chave} = ${valor}`);
+    await renderSettingsConsumo();
+  } catch (e) {
+    addSysMsg(`não deu para salvar ${chave}: ${e.message}`);
+  }
+};
 
 // delegação: os painéis são re-renderizados a cada mudança
 document.getElementById('settings-modelos').addEventListener('click', (ev) => {

@@ -20,10 +20,10 @@ class TestDefaults:
     def test_sem_config(self, tmp_path):
         cfg = contexto.carregar(tmp_path / "nao-existe.json")
 
-        assert contexto.teto_tokens("local", cfg=cfg) == 32_000
+        assert contexto.teto_tokens("local", cfg=cfg) == 100_000
         assert contexto.teto_tokens("nuvem", cfg=cfg) == 128_000
         assert contexto.chars_por_token(cfg) == 3
-        assert contexto.teto_chars("local", cfg=cfg) == 96_000
+        assert contexto.teto_chars("local", cfg=cfg) == 300_000
         assert contexto.keep_last("local", cfg) == 4
         assert contexto.keep_last("nuvem", cfg) == 6
         assert contexto.anexo(cfg) == {"previa_chars": 2000, "teto_tokens": 8000}
@@ -35,13 +35,13 @@ class TestDefaults:
 
         cfg = contexto.carregar(caminho)
 
-        assert contexto.teto_tokens("local", cfg=cfg) == 32_000
+        assert contexto.teto_tokens("local", cfg=cfg) == 100_000
 
     def test_config_sem_bloco_contexto(self, tmp_path):
         caminho = tmp_path / "ciel_config.json"
         caminho.write_text(json.dumps({"web": {"perfil": "local"}}), encoding="utf-8")
 
-        assert contexto.teto_tokens("local", cfg=contexto.carregar(caminho)) == 32_000
+        assert contexto.teto_tokens("local", cfg=contexto.carregar(caminho)) == 100_000
 
 
 class TestOverride:
@@ -59,12 +59,12 @@ class TestOverride:
         assert contexto.teto_tokens("local", "gemma4:cloud", cfg) == 24_000
         assert contexto.teto_tokens("local", "gemma4", cfg) == 24_000      # sem tag
         assert contexto.teto_tokens("nuvem", "deepseek-chat", cfg) == 200_000
-        assert contexto.teto_tokens("local", "outro-modelo", cfg) == 32_000
+        assert contexto.teto_tokens("local", "outro-modelo", cfg) == 100_000
 
     def test_chars_por_token(self, tmp_path):
         cfg = contexto.carregar(_config(tmp_path, {"chars_por_token": 4}))
 
-        assert contexto.teto_chars("local", cfg=cfg) == 128_000
+        assert contexto.teto_chars("local", cfg=cfg) == 400_000
 
     def test_keep_last_e_anexo(self, tmp_path):
         cfg = contexto.carregar(_config(tmp_path, {
@@ -83,7 +83,7 @@ class TestOverride:
             "chars_por_token": 0,
         }))
 
-        assert contexto.teto_tokens("local", cfg=cfg) == 32_000
+        assert contexto.teto_tokens("local", cfg=cfg) == 100_000
         assert contexto.chars_por_token(cfg) == 3
 
     def test_perfil_alias(self, tmp_path):
@@ -91,7 +91,7 @@ class TestOverride:
 
         assert contexto.teto_tokens("cloud", cfg=cfg) == 64_000
         assert contexto.teto_tokens("build", cfg=cfg) == 64_000
-        assert contexto.teto_tokens("", cfg=cfg) == 32_000
+        assert contexto.teto_tokens("", cfg=cfg) == 100_000
 
 class TestCotaSessao:
     """A cota da sessão é acumulada e separada da janela do turno."""

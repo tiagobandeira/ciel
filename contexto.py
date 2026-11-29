@@ -4,7 +4,8 @@ contexto.py — orçamento de contexto por perfil e por modelo.
 Medição real (2026-11, perfil local com `gemma4:cloud`): um "oi" custa
 ~13.082 tokens de entrada (system prompt + schema de 50+ tools) e uma task de
 2 steps ~27k. O prompt fixo come o orçamento antes da conversa começar — por
-isso o default local é 32k tokens (16k é piso) e o da nuvem é 128k.
+isso o default local é 100k tokens (64k é o piso confortável para um modelo
+local; o `gemma4:cloud` mantém 64k via `por_modelo`) e o da nuvem é 128k.
 
 O teto é a janela útil do modelo, não um número inventado: os valores ficam em
 `ciel_config.json` (bloco `contexto`), com override por modelo. `chars_por_token`
@@ -21,7 +22,7 @@ ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT / "ciel_config.json"
 
 DEFAULTS: dict = {
-    "teto_tokens":       {"local": 32000, "nuvem": 128000},
+    "teto_tokens":       {"local": 100000, "nuvem": 128000},
     "por_modelo":        {},
     "chars_por_token":   3,
     "anexo": {

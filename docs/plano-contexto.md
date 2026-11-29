@@ -9,7 +9,7 @@ fundo — **quanto do conteúdo a sessão manda para o orquestrador**.
 
 Já entrou (incremento 1, Parte 1):
 
-- `contexto.py` — defaults por perfil (local **32k** / nuvem **128k** tokens),
+- `contexto.py` — defaults por perfil (local **100k** / nuvem **128k** tokens),
   override por modelo (nome ou família), `chars_por_token` (3), `keep_last`,
   bloco do anexo e `avisar_truncamento`; config corrompida cai no default.
 - Compactação de histórico roda em **todos os perfis** (antes só nuvem), com
@@ -23,10 +23,10 @@ Já entrou (incremento 1, Parte 1):
 Também já entrou (Parte 3.2, 2026-11-06):
 
 - **distinção turno x sessão**: `teto_tokens` é a janela de **uma** chamada
-  (local 32k, override `gemma4:cloud` 64k, nuvem 128k); `cota_sessao_tokens` é
+  (local 100k, override `gemma4:cloud` 64k, nuvem 128k); `cota_sessao_tokens` é
   o **acumulado de tokens de entrada** da sessão (1M local / 2M nuvem) — o
-  último recurso contra loop/leitura gigante. 32k por sessão não dava alguns
-  turnos, e essa era a confusão.
+  último recurso contra loop/leitura gigante. Usar a janela como cota por
+  sessão não dava alguns turnos, e essa era a confusão.
 - cota da sessão persistida em `data/session_usage.json` (entrada, saída,
   último turno e faixa de aviso já emitida); sobrevive restart e troca de sessão.
 - avisos em **80%/95%** (painel + SSE `cota`); o turno que cruza o teto termina e
@@ -108,16 +108,18 @@ O teto é a janela útil do modelo (número que aparece no card dele), não um
 número mágico nosso. Medição no histórico real (perfil local, `gemma4:cloud`):
 "oi" = **13.082 tokens** de entrada, "valeu" = 13.546, e uma task simples de
 2 steps = **26.7k–26.9k**. O prompt fixo (system + schema de 50+ tools) come o
-orçamento antes da conversa começar — por isso o default local é **32k tokens**
-(16k é o piso: cabe um turno de chat, não uma task; 32k cobre a task simples) e
-**128k na nuvem** — sobrescrevível por modelo e depois editável no painel de
-configurações do site.
+orçamento antes da conversa começar — por isso o default local é **100k tokens**
+(a revisão de 29/11/2026 subiu de 32k: o prompt fixo cresceu para ~24k e tasks
+com leitura de URL não cabiam; é teto, não mínimo). O `gemma4:cloud` fica em
+**64k** via `por_modelo`, e a nuvem em **128k** — sobrescrevível por modelo e
+editável no painel de configurações do site.
 
 ```json
 {
+  "tarefas": { "max_steps": 12, "max_steps_nuvem": 15 },
   "contexto": {
-    "teto_tokens":  { "local": 32000, "nuvem": 128000 },
-    "por_modelo":   { "gemma4:cloud": 32000, "deepseek-chat": 128000 },
+    "teto_tokens":  { "local": 100000, "nuvem": 128000 },
+    "por_modelo":   { "gemma4:cloud": 64000, "deepseek-chat": 128000 },
     "chars_por_token": 3,
     "anexo": {
       "previa_chars": 2000,
@@ -391,10 +393,11 @@ aqui para não ser esquecido, mas não bloqueia a funcionalidade.
 ## Decisões (respondidas em 2026-11-05)
 
 1. **Teto por perfil e por modelo, em tokens.** Medição: "oi" ≈ 13k tokens de
-   entrada (system + schema). Default local **32k** (16k é o piso, sobra pouca
-   folga) e nuvem **128k**; override por modelo no `ciel_config.json` e, na
-   versão web, no painel de configurações. O código converte para chars com
-   `chars_por_token` (3) só onde ainda não mede tokens.
+   entrada (system + schema). Default local **100k** (revisado em 29/11/2026:
+   o prompt fixo cresceu e 32k não cabia task com URL) e nuvem **128k**;
+   override por modelo no `ciel_config.json` e, na versão web, no painel de
+   configurações. O código converte para chars com `chars_por_token` (3) só onde
+   ainda não mede tokens.
 2. **Anexo separado do orçamento do histórico.** No perfil local o turno carrega
    só a prévia; o conteúdo completo fica em disco e quem lê é o secundário. Se
    precisar de detalhe, o orquestrador pesquisa (na resposta do secundário, no

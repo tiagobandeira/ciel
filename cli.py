@@ -57,6 +57,7 @@ from task_defs import (
     find_tasks,
     is_trusted_task_path,
     load_task,
+    max_steps_padrao,
 )
 
 # ── config ────────────────────────────────────────────────────────────────────
@@ -64,9 +65,19 @@ OLLAMA_URL       = "http://localhost:11434/api/chat"
 DEFAULT_MODEL    = "gemma4:cloud" #ou local "gemma4:e2b-it-qat"
 DEFAULT_AGENT    = "general"
 MAX_STEPS        = 6
-MAX_STEPS_TASK   = 9   # +3 para tasks 
-MAX_STEPS_TASK_NUVEM = 12  # escrita longa no perfil nuvem; 12 + checagem no limite
+MAX_STEPS_TASK   = 12
+MAX_STEPS_TASK_NUVEM = 15  # escrita longa no perfil nuvem; 12 + checagem no limite
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
+
+
+def _task_max_steps(task: dict, perfil: str = "local") -> int:
+    """Steps da task: `max_steps:` do arquivo > default do config/perfil."""
+    passos = max_steps_padrao(perfil)
+    try:
+        proprio = int(task.get("max_steps") or 0)
+    except (TypeError, ValueError):
+        proprio = 0
+    return proprio if proprio > 0 else passos
 
 
 
@@ -288,11 +299,7 @@ def _run_skill_board_cli(
         session_id=(
             str(current_session_id) if current_session_id else None
         ),
-        max_steps_per_task=(
-            MAX_STEPS_TASK_NUVEM
-            if _SESSION.get("perfil") == PERFIL_NUVEM
-            else MAX_STEPS_TASK
-        ),
+        max_steps_per_task=max_steps_padrao(_SESSION.get("perfil")),
         mcp_manager=mcp_manager,
         callbacks=callbacks,
         on_event=on_event,
@@ -1315,6 +1322,7 @@ def run_task_headless(task_path: Path, args) -> int:
 
     # ── executa ────────────────────────────────────────────────────────────
     task_prompt = build_task_prompt(task)
+    _task_steps = _task_max_steps(task, _SESSION.get("perfil", "local"))
     use_queue = not getattr(args, "no_queue", False)
     try:
         if use_queue:
@@ -1322,7 +1330,7 @@ def run_task_headless(task_path: Path, args) -> int:
             _on_queue = _callbacks.pop("_on_queue_action", None)
             result = run_task(
                 task, tools, schema, args.model, agent_info,
-                max_steps=MAX_STEPS_TASK,
+                max_steps=_task_steps,
                 mcp_manager=mcp_manager,
                 on_queue_action=_on_queue,
                 **_callbacks,
@@ -1330,7 +1338,7 @@ def run_task_headless(task_path: Path, args) -> int:
         else:
             result = run_agent(
                 task_prompt, tools, schema, args.model, agent_info,
-                max_steps=MAX_STEPS_TASK,
+                max_steps=_task_steps,
                 mcp_manager=mcp_manager,
                 **_run_agent_callbacks({"trust_tool_creation": args.auto}, interactive=False),
             )
@@ -2705,9 +2713,10 @@ def main():
                 console.print(f"  [err]'{task_path.name}' não segue o formato de task.[/err]\n")
                 continue
 
+            _task_steps = _task_max_steps(task, _SESSION.get("perfil", "local"))
             console.print(
                 f"\n  [user]criar:[/user] {arg}  "
-                f"[muted]{len(task['acoes'])} ações · até {MAX_STEPS_TASK} steps[/muted]\n"
+                f"[muted]{len(task['acoes'])} ações · até {_task_steps} steps[/muted]\n"
             )
 
             task_prompt = build_task_prompt(task)
@@ -2718,11 +2727,7 @@ def main():
                 task_prompt, tools, schema, args.model, agent_info,
                 history=history[:-1],
                 session_id=str(current_session_id) if current_session_id else None,
-                max_steps=(
-                    MAX_STEPS_TASK_NUVEM
-                    if _SESSION.get("client") is not None
-                    else MAX_STEPS_TASK
-                ),
+                max_steps=_task_steps,
                 mcp_manager=mcp_manager,
                 **_run_agent_callbacks(session_flags),
             )
@@ -3564,11 +3569,7 @@ def main():
                     session_id=(
                         str(current_session_id) if current_session_id else None
                     ),
-                    max_steps_per_task=(
-                        MAX_STEPS_TASK_NUVEM
-                        if effective_perfil == PERFIL_NUVEM
-                        else MAX_STEPS_TASK
-                    ),
+                    max_steps_per_task=max_steps_padrao(effective_perfil),
                     mcp_manager=mcp_manager,
                     callbacks=_callbacks,
                     on_event=on_multitask_event,
@@ -3721,9 +3722,12 @@ def main():
                     f"  [muted]o agente tentará criar as tools necessárias.[/muted]\n"
                 )
 
+            _perfil_task = _SESSION.get("perfil", "local")
+            _task_steps = _task_max_steps(task, _perfil_task)
+
             console.print(
                 f"\n  [user]task:[/user] {task['nome']}  "
-                f"[muted]{len(task['acoes'])} ações · até {MAX_STEPS_TASK} steps[/muted]\n"
+                f"[muted]{len(task['acoes'])} ações · até {_task_steps} steps[/muted]\n"
             )
 
             task_prompt = build_task_prompt(task)
@@ -3734,14 +3738,6 @@ def main():
             _on_queue = _callbacks.pop("_on_queue_action", None)
             _use_client = _SESSION.get("client")
             _task_model = "" if _use_client is not None else args.model
-            _task_steps = MAX_STEPS_TASK
-            _task_max = 0
-            try:
-                _task_max = int(task.get("max_steps") or 0)
-            except (TypeError, ValueError):
-                pass
-            if _task_max > 0:
-                _task_steps = _task_max
             if getattr(args, "no_queue", False):
                 agent_result = _run_agent_session(
                     task_prompt, tools, schema, args.model, agent_info,

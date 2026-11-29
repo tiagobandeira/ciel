@@ -107,12 +107,15 @@ auth: AuthManager | None = None
 
 # ── importações do core ───────────────────────────────────────────────────────
 # run_agent vem do agent_loop (fonte única após refatoração da CLI)
-from agent_loop import run_agent, AgentResult, _call_model, OLLAMA_URL
+from agent_loop import (
+    run_agent, AgentResult, _call_model, OLLAMA_URL,
+    MAX_STEPS as MAX_STEPS_CHAT,
+)
 from cli import (
     load_task, find_tasks, build_task_prompt, is_trusted_task_path,
     _reload_tools, _handle_auto_tool, _save_session,
-    MAX_STEPS, MAX_STEPS_TASK,
 )
+from task_defs import max_steps_padrao
 from tool_dispatch import filter_unsafe, UNSAFE_TOOLS
 from workspace import init_workspace
 
@@ -809,7 +812,8 @@ USO_PATH = ROOT / "data" / "session_usage.json"
 
 
 def _uso_da_sessao(sessao) -> dict:
-    vazio = {"entrada": 0, "saida": 0, "ultimo_entrada": 0, "aviso": 0.0, "atualizado": ""}
+    vazio = {"entrada": 0, "saida": 0, "ultimo_entrada": 0,
+             "pico_entrada": 0, "aviso": 0.0, "atualizado": ""}
     if sessao is None:
         return vazio
     bruto = _ler_json(USO_PATH).get(str(sessao))
@@ -819,13 +823,21 @@ def _uso_da_sessao(sessao) -> dict:
         "entrada":        int(bruto.get("entrada", 0) or 0),
         "saida":          int(bruto.get("saida", 0) or 0),
         "ultimo_entrada": int(bruto.get("ultimo_entrada", 0) or 0),
+        # `pico_entrada`: prompt da última chamada (janela real). Sessões
+        # antigas não têm o campo: cai no último envio, que era o que existia.
+        "pico_entrada":   int(bruto.get("pico_entrada", 0) or 0),
         "aviso":          float(bruto.get("aviso", 0) or 0),
         "atualizado":     str(bruto.get("atualizado", "") or ""),
     }
 
 
-def _registrar_uso(sessao, entrada: int, saida: int) -> dict:
-    """Soma o turno ao acumulado da sessão e devolve o novo total."""
+def _registrar_uso(sessao, entrada: int, saida: int, pico: int | None = None) -> dict:
+    """Soma o turno ao acumulado da sessão e devolve o novo total.
+
+    `entrada` é a soma de todas as chamadas do turno (cota da sessão).
+    `pico` é o maior prompt de UMA chamada (janela); sem ele vale `entrada`,
+    preservando o comportamento de turnos de uma chamada só.
+    """
     if sessao is None:
         return _uso_da_sessao(None)
     dados = _ler_json(USO_PATH)
@@ -833,6 +845,7 @@ def _registrar_uso(sessao, entrada: int, saida: int) -> dict:
     atual["entrada"]        += int(entrada or 0)
     atual["saida"]          += int(saida or 0)
     atual["ultimo_entrada"]  = int(entrada or 0)
+    atual["pico_entrada"]    = int(pico if pico is not None else entrada) or 0
     atual["atualizado"]      = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
     dados[str(sessao)] = atual
     _gravar_json(USO_PATH, dados)
@@ -972,6 +985,73 @@ def api_compress_session():
         }), 502
 
 
+def _pico_tokens(result) -> int:
+    """Tokens de entrada da última chamada (janela), com fallback no pico em chars."""
+    ultimo = int(getattr(result, "last_tokens_in", 0) or 0)
+    if ultimo > 0:
+        return ultimo
+    pico_chars = int(getattr(result, "context_peak_chars", 0) or 0)
+    if pico_chars > 0:
+        return max(1, round(pico_chars / contexto.chars_por_token()))
+    return 0
+
+
+def _limite_do_resultado(result, max_steps: int, perfil: str = "local",
+                         tarefa: bool = True) -> dict | None:
+    """
+    Traduz o fim anormal do turno num aviso de limite para o chat.
+
+    Cobre os três casos que antes ficavam mudos: steps esgotados, orçamento de
+    tokens da task e contexto acima da janela do provedor (esse último virava
+    "Ollama não está respondendo", escondendo a causa).
+    """
+    status = str(getattr(result, "status", "") or "")
+    msg    = str(getattr(result, "message", "") or "")
+    baixo  = msg.lower()
+
+    if status == "limit":
+        if "orçamento de tokens" in baixo or "orcamento de tokens" in baixo:
+            return {
+                "tipo": "tokens",
+                "origem": "tarefa",
+                "detalhe": msg,
+                "usado": (int(getattr(result, "tokens_in", 0) or 0)
+                          + int(getattr(result, "tokens_out", 0) or 0)),
+                "teto": int(getattr(result, "budget_tokens", 0) or 0),
+                "config": "tarefas.max_tokens_por_task",
+            }
+        nuvem = str(perfil or "").strip().lower() in ("nuvem", "cloud", "build")
+        return {
+            "tipo": "steps",
+            "origem": "tarefa" if tarefa else "chat",
+            "detalhe": msg,
+            "usado": int(getattr(result, "steps", 0) or 0),
+            "teto": int(max_steps or 0),
+            "config": (("tarefas.max_steps_nuvem" if nuvem else "tarefas.max_steps")
+                       if tarefa else ""),
+        }
+
+    if status == "error" and any(p in baixo for p in (
+        "context length", "maximum context", "context window", "context_length",
+        "context_length_exceeded", "too many tokens", "maximum number of tokens",
+        "prompt is too long", "input is too long", "request too large",
+        "num_ctx", "contexto acima", "excede o contexto",
+    )):
+        pico_chars = int(getattr(result, "context_peak_chars", 0) or 0)
+        usado = (max(1, round(pico_chars / contexto.chars_por_token()))
+                 if pico_chars else _pico_tokens(result))
+        return {
+            "tipo": "contexto",
+            "origem": "provedor",
+            "detalhe": msg,
+            "usado": usado,
+            "teto": contexto.teto_tokens(perfil),
+            "config": ("contexto.teto_tokens.nuvem" if perfil == "nuvem"
+                       else "contexto.teto_tokens.local"),
+        }
+    return None
+
+
 def _bloqueio_cota_sessao():
     """
     Devolve a resposta de bloqueio quando a cota da sessão já foi atingida.
@@ -989,7 +1069,17 @@ def _bloqueio_cota_sessao():
             f"entrada). Resuma e continue nesta sessão (comprimir) ou comece "
             f"uma nova com o resumo; para aumentar, `cota_sessao_tokens`."
         ),
-        "limite": {"origem": "sessao", "usado": uso["entrada"], "teto": cota},
+        "limite": {
+            "tipo": "sessao",
+            "origem": "sessao",
+            "detalhe": (
+                f"cota da sessão atingida ({uso['entrada']:,} de {cota:,} "
+                f"tokens de entrada)"
+            ),
+            "usado": uso["entrada"],
+            "teto": cota,
+            "config": "contexto.cota_sessao_tokens",
+        },
     }), 429
 
 
@@ -1036,7 +1126,7 @@ def api_consumo():
     if not _is_authenticated():
         return jsonify({"error": "consumo exige login."}), 401
 
-    cfg = contexto.carregar()
+    cfg = contexto.carregar(CONFIG_PATH)
     modelo = state.model
     teto = contexto.teto_tokens(state.perfil, modelo, cfg)
     cota = contexto.cota_sessao_tokens(state.perfil, cfg)
@@ -1065,12 +1155,16 @@ def api_consumo():
             "entrada":        uso["entrada"],       # acumulado persistido
             "saida":          uso["saida"],
             "ultimo_entrada": uso["ultimo_entrada"],
+            "pico_entrada":   uso["pico_entrada"] or uso["ultimo_entrada"],
             "cota_tokens":    cota,
             "pct_cota":       round(contexto.fracao(uso["entrada"], cota) * 100, 1),
-            "pct_contexto":   round(contexto.fracao(uso["ultimo_entrada"], teto) * 100, 1),
+            # janela = última chamada (ou pico), nunca a soma dos steps
+            "pct_contexto":   round(contexto.fracao(
+                uso["pico_entrada"] or uso["ultimo_entrada"], teto) * 100, 1),
         },
         "secundario": secundario,
         "limite":     _ler_json(ROOT / "data" / "secondary_limite.json") or None,
+        "limites":    _limites_editaveis(cfg),
     })
 
 
@@ -1083,7 +1177,30 @@ def api_consumo():
 CONFIG_PATH      = ROOT / "ciel_config.json"
 PROVIDERS_PATH   = ROOT / "providers.json"
 REPO_URL         = "https://github.com/tiagobandeira/ciel"
-SETTINGS_EDITAVEIS = {"model", "perfil", "provedor"}
+LIMITES_EDITAVEIS = {"teto_local", "teto_nuvem", "max_steps", "max_steps_nuvem"}
+SETTINGS_EDITAVEIS = {"model", "perfil", "provedor"} | LIMITES_EDITAVEIS
+
+
+def _limites_editaveis(cfg: dict | None = None) -> dict:
+    """Valores de orçamento que a tela de consumo mostra e deixa editar."""
+    cfg = cfg or contexto.carregar(CONFIG_PATH)
+    return {
+        "teto_local":        contexto.teto_tokens("local", None, cfg),
+        "teto_nuvem":        contexto.teto_tokens("nuvem", None, cfg),
+        "max_steps":         max_steps_padrao("local", caminho=CONFIG_PATH),
+        "max_steps_nuvem":   max_steps_padrao("nuvem", caminho=CONFIG_PATH),
+    }
+
+
+def _int_no_intervalo(valor, minimo: int, maximo: int, rotulo: str) -> int:
+    """Converte para int e valida a faixa; ValueError vira 400 no chamador."""
+    try:
+        numero = int(valor)
+    except (TypeError, ValueError):
+        raise ValueError(f"{rotulo} precisa ser um número inteiro")
+    if not minimo <= numero <= maximo:
+        raise ValueError(f"{rotulo} fora da faixa {minimo}..{maximo}")
+    return numero
 
 
 def _ler_json(caminho: Path) -> dict:
@@ -1220,6 +1337,7 @@ def api_settings():
             "agents": len(list_agents()),
             "tools":  len(state.tools),
         },
+        "limites":     _limites_editaveis(),
         "repo": REPO_URL,
     })
 
@@ -1298,6 +1416,37 @@ def api_settings_save():
             except Exception as e:
                 return jsonify({"error": str(e)}), 400
 
+    try:
+        if "teto_local" in data or "teto_nuvem" in data:
+            ctx_cfg = config.get("contexto")
+            if not isinstance(ctx_cfg, dict):
+                ctx_cfg = {}
+            teto = ctx_cfg.get("teto_tokens")
+            if not isinstance(teto, dict):
+                teto = {}
+            if "teto_local" in data:
+                teto["local"] = _int_no_intervalo(
+                    data["teto_local"], 1_000, 2_000_000, "teto local")
+            if "teto_nuvem" in data:
+                teto["nuvem"] = _int_no_intervalo(
+                    data["teto_nuvem"], 1_000, 2_000_000, "teto nuvem")
+            ctx_cfg["teto_tokens"] = teto
+            config["contexto"] = ctx_cfg
+
+        if "max_steps" in data or "max_steps_nuvem" in data:
+            tarefas = config.get("tarefas")
+            if not isinstance(tarefas, dict):
+                tarefas = {}
+            if "max_steps" in data:
+                tarefas["max_steps"] = _int_no_intervalo(
+                    data["max_steps"], 1, 50, "steps de task")
+            if "max_steps_nuvem" in data:
+                tarefas["max_steps_nuvem"] = _int_no_intervalo(
+                    data["max_steps_nuvem"], 1, 50, "steps de task (nuvem)")
+            config["tarefas"] = tarefas
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
     config["web"] = web
     try:
         _gravar_json(CONFIG_PATH, config)
@@ -1308,6 +1457,7 @@ def api_settings_save():
         "model":        state.model,
         "perfil":       state.perfil,
         "perfil_label": state.model_label,
+        "limites":      _limites_editaveis(),
     })
 
 
@@ -1779,7 +1929,10 @@ def _publica_fim(turn_id: str, status: str, steps: int,
 
 def _trace_json(passos: list, status: str, steps: int,
                 tok_in: int, tok_out: int, t0: float,
-                arquivos: list | None = None) -> str | None:
+                arquivos: list | None = None,
+                limite: dict | None = None,
+                pico_tokens: int = 0,
+                compactions: int = 0) -> str | None:
     """
     Serializa o trace do turno para o histórico (None se não houve passo).
 
@@ -1793,11 +1946,14 @@ def _trace_json(passos: list, status: str, steps: int,
         {
             "passos": passos,
             "fim": {
-                "status":     status,
-                "steps":      steps,
-                "tokens_in":  tok_in,
-                "tokens_out": tok_out,
-                "ms":         int((time.monotonic() - t0) * 1000),
+                "status":              status,
+                "steps":               steps,
+                "tokens_in":           tok_in,
+                "tokens_out":          tok_out,
+                "pico_tokens":         pico_tokens,
+                "compactions":         compactions,
+                "limite":              limite,
+                "ms":                  int((time.monotonic() - t0) * 1000),
             },
             "arquivos": arquivos or [],
         },
@@ -2244,14 +2400,18 @@ def _chat_turn():
 
     # ── comandos especiais (/task, /tools, /tokens, /history ...) ────────────
     if user_input.startswith("/"):
+        limite_out: dict = {}
         reply, changed = handle_command(
             user_input, turn_id=turn_id, perguntas_interativas=perguntas_interativas,
-            arquivos=arquivos,
+            arquivos=arquivos, limite_out=limite_out,
         )
-        _publica_fim(turn_id, "done", 0, 0, 0, t0)
+        limite = limite_out.get("limite")
+        status = "limit" if limite else "done"
+        _publica_fim(turn_id, status, 0, 0, 0, t0)
         return jsonify({
-            "status":       "done",
+            "status":       status,
             "reply":        reply,
+            "limite":       limite,
             "tools_changed": changed,
             "session_id":   state.session_id,
             "turn_id":      turn_id,
@@ -2364,9 +2524,11 @@ def _chat_turn():
     state.tokens_in  += t_in
     state.tokens_out += t_out
     state.context_injection = None  # limpa após primeiro uso
+    limite = _limite_do_resultado(result, MAX_STEPS_CHAT, state.perfil,
+                                  tarefa=False)
 
     # cota da sessão (acumulada): avisa em 80/95% e sobrevive a restart
-    _uso = _registrar_uso(state.session_id, t_in, t_out)
+    _uso = _registrar_uso(state.session_id, t_in, t_out, pico=_pico_tokens(result))
     _avisar_cota_sessao(state.session_id, _uso,
                         contexto.cota_sessao_tokens(state.perfil))
 
@@ -2396,7 +2558,9 @@ def _chat_turn():
         })
 
     if result.status == "error":
-        final_reply = "⚠ Ollama não está respondendo. Reinicie o serviço e tente novamente."
+        # mostra a causa real (contexto, 401, conexão) em vez de um genérico
+        final_reply = (f"⚠ {result.message}" if result.message
+                       else "⚠ Ollama não está respondendo. Reinicie o serviço e tente novamente.")
     elif result.status == "cancelled":
         final_reply = "⏹ turno interrompido por você."
     else:
@@ -2407,7 +2571,10 @@ def _chat_turn():
     state.store.append_turn(
         state.session_id, "agent", final_reply, ts,
         trace=_trace_json(trace, result.status, result.steps, t_in, t_out, t0,
-                          arquivos=arquivos),
+                          arquivos=arquivos,
+                          limite=limite,
+                          pico_tokens=_pico_tokens(result),
+                          compactions=getattr(result, "compactions", 0)),
     )
 
     _publica_fim(turn_id, result.status, result.steps, t_in, t_out, t0)
@@ -2415,6 +2582,7 @@ def _chat_turn():
         "status":        result.status,   # "done" | "limit" | "error"
         "reply":         final_reply,
         "branch_notice": branch_notice,
+        "limite":        limite,
         "tokens_in":     t_in,
         "tokens_out":    t_out,
         "tools_changed": tools_changed,
@@ -2427,12 +2595,15 @@ def _chat_turn():
 # ── handler de comandos internos ──────────────────────────────────────────────
 def handle_command(cmd: str, turn_id: str | None = None,
                    perguntas_interativas: bool = False,
-                   arquivos: list | None = None) -> tuple[str, bool]:
+                   arquivos: list | None = None,
+                   limite_out: dict | None = None) -> tuple[str, bool]:
     """
     Processa /comandos do frontend.
     `perguntas_interativas` liga on_ask_user no /task (só o site simples).
     `arquivos`, se passado, recebe os arquivos gerados pelo /task — o mesmo
     coletor do turno normal, para o site abrir a prévia.
+    `limite_out`, se passado, recebe {"limite": {...}} quando o /task para por
+    limite (steps/tokens/contexto) — é o que vira aviso no chat.
     Retorna (reply_str, tools_changed_bool).
     """
     changed = False
@@ -2476,6 +2647,14 @@ def handle_command(cmd: str, turn_id: str | None = None,
         if not task:
             return f"arquivo `{task_path.name}` não segue o formato de task.", False
 
+        # steps: campo da task > bloco `tarefas` do config (12 local / 15 nuvem)
+        try:
+            _task_max = int(task.get("max_steps") or 0)
+        except (TypeError, ValueError):
+            _task_max = 0
+        max_steps = _task_max or max_steps_padrao(
+            state.perfil, caminho=CONFIG_PATH)
+
         task_prompt = build_task_prompt(task)
         ts = datetime.now().strftime("%a %H:%M")
         sid = _garantir_sessao(f"task {task['nome']}")
@@ -2501,7 +2680,7 @@ def handle_command(cmd: str, turn_id: str | None = None,
                 history=state.history[:-1],
                 web_base_url=state.base_url,
                 session_id=str(state.session_id) if state.session_id else None,
-                max_steps=MAX_STEPS_TASK,
+                max_steps=max_steps,
                 on_confirm_tool=None,
                 on_confirm_path=_server_confirm_path,
                 on_ask_user=(
@@ -2520,14 +2699,20 @@ def handle_command(cmd: str, turn_id: str | None = None,
             arquivos.extend(_arquivos_do_turno(foto_antes, _foto_data()))
         state.tokens_in  += result.tokens_in
         state.tokens_out += result.tokens_out
-        _uso = _registrar_uso(state.session_id, result.tokens_in, result.tokens_out)
+        limite = _limite_do_resultado(result, max_steps, state.perfil)
+        if limite is not None and limite_out is not None:
+            limite_out["limite"] = limite
+        _uso = _registrar_uso(
+            state.session_id, result.tokens_in, result.tokens_out,
+            pico=_pico_tokens(result))
         _avisar_cota_sessao(state.session_id, _uso,
                             contexto.cota_sessao_tokens(state.perfil))
 
         if result.status == "needs_tool":
             return "⚠ A task requer uma tool que ainda não existe.", False
         if result.status == "error":
-            return "⚠ Ollama não está respondendo. Reinicie o serviço e tente novamente.", False
+            return (f"⚠ {result.message}" if result.message
+                    else "⚠ Ollama não está respondendo. Reinicie o serviço e tente novamente."), False
 
         final = result.message
         ts = datetime.now().strftime("%a %H:%M")
@@ -2539,6 +2724,9 @@ def handle_command(cmd: str, turn_id: str | None = None,
                     trace, result.status, result.steps,
                     result.tokens_in, result.tokens_out, t0_task,
                     arquivos=arquivos,
+                    limite=limite,
+                    pico_tokens=_pico_tokens(result),
+                    compactions=getattr(result, "compactions", 0),
                 ),
             )
         return final, changed

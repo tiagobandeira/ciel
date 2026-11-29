@@ -54,8 +54,8 @@ import contexto
 
 OLLAMA_URL    = "http://localhost:11434/api/chat"
 MAX_STEPS     = 9
-MAX_STEPS_TASK = 9
-MAX_STEPS_TASK_NUVEM = 12  # escrita longa no perfil nuvem
+MAX_STEPS_TASK = 12
+MAX_STEPS_TASK_NUVEM = 15  # escrita longa no perfil nuvem
 
 # ── tipos dos callbacks ───────────────────────────────────────────────────────
 
@@ -510,6 +510,8 @@ class AgentResult:
         proposal: dict | None = None,
         tokens_in: int = 0,
         tokens_out: int = 0,
+        last_tokens_in: int = 0,
+        budget_tokens: int = 0,
         steps: int = 0,
         parse_errors: int = 0,
         compactions: int = 0,
@@ -527,6 +529,9 @@ class AgentResult:
         self.proposal = proposal
         self.tokens_in  = tokens_in
         self.tokens_out = tokens_out
+        # última chamada (não a soma): é o que compara com a janela do modelo
+        self.last_tokens_in = last_tokens_in
+        self.budget_tokens  = budget_tokens
         self.steps    = steps
         self.parse_errors = parse_errors
         self.compactions = compactions
@@ -625,6 +630,7 @@ def run_agent(
                   else contexto.keep_last(profile, _ctx_cfg))
     total_in  = 0
     total_out = 0
+    last_in   = 0   # tokens de entrada da última chamada (janela, não soma)
     parse_errors = 0
     compactions = 0
     context_peak_chars = 0
@@ -634,7 +640,9 @@ def run_agent(
     def _mk(status: str, message: str = "", proposal=None, steps: int = 0) -> AgentResult:
         return AgentResult(
             status, message, proposal,
-            tokens_in=total_in, tokens_out=total_out, steps=steps,
+            tokens_in=total_in, tokens_out=total_out,
+            last_tokens_in=last_in, budget_tokens=budget_tokens,
+            steps=steps,
             parse_errors=parse_errors, compactions=compactions,
             context_peak_chars=context_peak_chars,
             tool_calls=tool_calls, batch_calls=batch_calls,
@@ -750,6 +758,7 @@ def run_agent(
             raw, t_in, t_out = completion.as_tuple()
             total_in  += t_in
             total_out += t_out
+            last_in    = t_in
             if budget_tokens and total_in + total_out >= budget_tokens:
                 _call(on_limit, step, total_in, total_out)
                 return _mk(
@@ -763,8 +772,20 @@ def run_agent(
             return _mk("error", msg, steps=step)
         except requests.RequestException as e:
             target = "o cliente de modelo" if model_client is not None else "Ollama"
-            msg = f"Erro de conexão com {target}: {e}"
-            _call(on_error, "connection", str(e))
+            # o HTTPError do requests não carrega o corpo; provedores explicam
+            # ali "maximum context length…". Sem isso o limite de contexto
+            # virava um erro genérico de conexão.
+            detalhe = str(e)
+            resposta = getattr(e, "response", None)
+            if resposta is not None:
+                try:
+                    corpo = (resposta.text or "").strip()
+                except Exception:
+                    corpo = ""
+                if corpo:
+                    detalhe = f"{detalhe} — {corpo[:1000]}"
+            msg = f"Erro de conexão com {target}: {detalhe}"
+            _call(on_error, "connection", detalhe)
             return _mk("error", msg, steps=step)
         finally:
             _call(on_model_end, step)

@@ -51,8 +51,8 @@ class TestConsumo:
 
         assert r.status_code == 200
         assert dados["perfil"] == "local"
-        assert dados["contexto"]["teto_tokens"] == 32_000
-        assert dados["contexto"]["teto_perfil"] == 32_000
+        assert dados["contexto"]["teto_tokens"] == 100_000
+        assert dados["contexto"]["teto_perfil"] == 100_000
         assert dados["contexto"]["anexo"]["previa_chars"] == 2_000
         assert dados["contexto"]["avisos"] == [0.8, 0.95]
         assert dados["sessao"]["id"] == 12
@@ -97,12 +97,26 @@ class TestUsoDaSessao:
         assert uso["entrada"] == 3_000
         assert uso["saida"] == 150
         assert uso["ultimo_entrada"] == 2_000
+        assert uso["pico_entrada"] == 2_000
 
         dados = cliente.get("/api/consumo").get_json()["sessao"]
         assert dados["entrada"] == 3_000
         assert dados["ultimo_entrada"] == 2_000
+        assert dados["pico_entrada"] == 2_000
         assert dados["pct_cota"] == 0.3
-        assert dados["pct_contexto"] == round(2_000 / 32_000 * 100, 1)
+        assert dados["pct_contexto"] == round(2_000 / 100_000 * 100, 1)
+
+    def test_pico_nao_e_a_soma_dos_steps(self, amb):
+        """Task de 3 chamadas: a janela é o pico (última), não 3 × prompt."""
+        servidor, cliente, _ = amb
+
+        servidor._registrar_uso(12, 36_000, 400, pico=13_000)
+
+        uso = servidor._uso_da_sessao(12)
+        assert uso["entrada"] == 36_000        # cota da sessão: soma
+        assert uso["pico_entrada"] == 13_000   # janela: uma chamada
+        dados = cliente.get("/api/consumo").get_json()["sessao"]
+        assert dados["pct_contexto"] == round(13_000 / 100_000 * 100, 1)
 
     def test_sessao_diferente_nao_soma(self, amb):
         servidor, _, _ = amb
@@ -148,9 +162,11 @@ class TestBloqueioDaSessao:
 
         assert r.status_code == 429
         assert "cota da sessão" in dados["error"]
-        assert dados["limite"] == {
-            "origem": "sessao", "usado": 1_000_000, "teto": 1_000_000,
-        }
+        assert dados["limite"]["tipo"] == "sessao"
+        assert dados["limite"]["origem"] == "sessao"
+        assert dados["limite"]["usado"] == 1_000_000
+        assert dados["limite"]["teto"] == 1_000_000
+        assert dados["limite"]["config"] == "contexto.cota_sessao_tokens"
 
     def test_comando_continua_liberado(self, amb, monkeypatch):
         servidor, cliente, raiz = amb
@@ -169,6 +185,60 @@ class TestBloqueioDaSessao:
 
         assert r.status_code == 200
         assert chamado["cmd"].startswith("/history")
+
+class TestAvisoDeLimite:
+    """O que o /api/chat devolve em `limite` para o chat mostrar o aviso."""
+
+    def test_steps(self):
+        import server
+
+        fake = SimpleNamespace(
+            status="limit", message="⚠ Limite de steps atingido sem conclusão.",
+            steps=12, tokens_in=30_000, tokens_out=500, budget_tokens=0,
+        )
+        lim = server._limite_do_resultado(fake, 12, "local")
+
+        assert lim["tipo"] == "steps"
+        assert lim["usado"] == 12
+        assert lim["teto"] == 12
+        assert lim["config"] == "tarefas.max_steps"
+
+    def test_orcamento_de_tokens(self):
+        import server
+
+        fake = SimpleNamespace(
+            status="limit",
+            message="⚠ Orçamento de tokens da task atingido (36000).",
+            steps=4, tokens_in=35_000, tokens_out=1_000, budget_tokens=36_000,
+        )
+        lim = server._limite_do_resultado(fake, 12, "nuvem")
+
+        assert lim["tipo"] == "tokens"
+        assert lim["teto"] == 36_000
+        assert lim["usado"] == 36_000
+        assert lim["config"] == "tarefas.max_tokens_por_task"
+
+    def test_contexto_do_provedor_nao_vira_ollama_mudo(self):
+        import server
+
+        fake = SimpleNamespace(
+            status="error",
+            message="Erro de conexão com o cliente de modelo: 400 maximum context length",
+            steps=2, tokens_in=5_000, tokens_out=100,
+            last_tokens_in=13_500, context_peak_chars=0,
+        )
+        lim = server._limite_do_resultado(fake, 12, "local")
+
+        assert lim["tipo"] == "contexto"
+        assert lim["usado"] == 13_500
+        assert lim["config"] == "contexto.teto_tokens.local"
+
+    def test_turno_normal_nao_tem_limite(self):
+        import server
+
+        fake = SimpleNamespace(status="done", message="ok", steps=1)
+        assert server._limite_do_resultado(fake, 9, "local") is None
+
 
 class TestSessaoDaTask:
     """/task consome tokens sem passar pelo turno normal: precisa de sessão."""
@@ -225,6 +295,69 @@ class TestSessaoDaTask:
         assert estado.session_id == 77
         assert servidor._uso_da_sessao(77)["entrada"] == 120
         assert "ok" in reply
+
+    def _preparar(self, servidor):
+        estado = servidor.state
+        estado.session_id = 12
+        estado.history = []
+        estado.tools = {}
+        estado.schema = []
+        estado.agent_info = {"id": "general"}
+        estado.base_url = ""
+        estado.model_client = None
+        estado.agent_id = "general"
+        estado.tokens_in = 0
+        estado.tokens_out = 0
+
+        class Store:
+            def append_turn(self, *args, **kwargs):
+                pass
+
+        estado.store = Store()
+        return estado
+
+    def test_task_que_bate_no_limite_devolve_aviso(self, amb, monkeypatch):
+        servidor, _, _ = amb
+        self._preparar(servidor)
+        fake = SimpleNamespace(
+            status="limit", message="⚠ Limite de steps atingido sem conclusão.",
+            steps=12, tokens_in=15_000, tokens_out=100,
+        )
+        monkeypatch.setattr(servidor, "run_agent", lambda *a, **k: fake)
+
+        task = next(Path("tasks").glob("*.md"))
+        limite_out = {}
+        reply, changed = servidor.handle_command(
+            f"/task {task.stem}", limite_out=limite_out)
+
+        assert "Limite de steps" in reply
+        assert limite_out["limite"] == {
+            "tipo": "steps",
+            "origem": "tarefa",
+            "detalhe": "⚠ Limite de steps atingido sem conclusão.",
+            "usado": 12,
+            "teto": 12,
+            "config": "tarefas.max_steps",
+        }
+
+    def test_task_usa_max_steps_do_config(self, amb, monkeypatch):
+        servidor, _, raiz = amb
+        self._preparar(servidor)
+        (raiz / "ciel_config.json").write_text(
+            json.dumps({"tarefas": {"max_steps": 20}}), encoding="utf-8")
+        capturado = {}
+
+        def fake_run(*args, **kwargs):
+            capturado.update(kwargs)
+            return SimpleNamespace(status="done", message="ok", steps=2,
+                                   tokens_in=10, tokens_out=2)
+
+        monkeypatch.setattr(servidor, "run_agent", fake_run)
+
+        task = next(Path("tasks").glob("*.md"))
+        servidor.handle_command(f"/task {task.stem}")
+
+        assert capturado["max_steps"] == 20
 class TestCompressaoDaSessao:
     """POST /api/session/compress: resumo + reset da cota sem trocar de id."""
 

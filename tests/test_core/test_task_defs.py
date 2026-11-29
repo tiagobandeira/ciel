@@ -5,6 +5,7 @@ Cobre `task_defs.py` (o que antes vivia em cli.py) e garante que os
 reexports de compatibilidade continuam funcionando.
 """
 
+import json
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ from task_defs import (
     find_tasks,
     is_trusted_task_path,
     load_task,
+    max_steps_padrao,
 )
 
 
@@ -157,6 +159,30 @@ class TestBuildTaskPrompt:
         assert "1. passo 1 [tool: calculator]" in prompt
         assert "2. passo 2" in prompt
         assert "arquivo gerado com sucesso" in prompt
+
+
+class TestMaxStepsPadrao:
+    """Teto global de steps: `tarefas.max_steps` no config > default 12/15."""
+
+    def _config(self, tmp_path, tarefas):
+        path = tmp_path / "ciel_config.json"
+        path.write_text(json.dumps({"tarefas": tarefas}), encoding="utf-8")
+        return path
+
+    def test_sem_config(self, tmp_path):
+        ausente = tmp_path / "nao-existe.json"
+        assert max_steps_padrao("local", caminho=ausente) == 12
+        assert max_steps_padrao("nuvem", caminho=ausente) == 15
+
+    def test_config_por_perfil(self, tmp_path):
+        path = self._config(tmp_path, {"max_steps": 20, "max_steps_nuvem": 25})
+        assert max_steps_padrao("local", caminho=path) == 20
+        assert max_steps_padrao("cloud", caminho=path) == 25
+
+    def test_valores_invalidos_caem_no_default(self, tmp_path):
+        path = self._config(tmp_path, {"max_steps": 0, "max_steps_nuvem": 99})
+        assert max_steps_padrao("local", caminho=path) == 12
+        assert max_steps_padrao("nuvem", caminho=path) == 15
 
 
 class TestReexports:

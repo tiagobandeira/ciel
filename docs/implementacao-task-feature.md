@@ -111,7 +111,7 @@ No topo do arquivo, junto com as constantes:
 
 ```python
 MAX_STEPS       = 6
-MAX_STEPS_TASK  = 9   # +3 para tasks (plano já vem pronto)
+MAX_STEPS_TASK  = 12  # default local; configurável em tarefas.max_steps
 ```
 
 O `run_agent` já recebe `MAX_STEPS` implicitamente via closure — basta torná-lo
@@ -289,7 +289,7 @@ Adicionar linha no `/ajuda`:
 | O que | Onde | Impacto |
 |---|---|---|
 | `load_task`, `find_tasks`, `build_task_prompt` | novas funções no `cli.py` | nenhum no loop |
-| `MAX_STEPS_TASK = 9` | constantes no topo | nenhum no comportamento atual |
+| `MAX_STEPS_TASK = 12` (local) / `15` (nuvem) | `tarefas.max_steps` no config; `max_steps:` da task vence |
 | parâmetro `max_steps` no `run_agent` | assinatura da função | retrocompatível (default = `MAX_STEPS`) |
 | handler `/task` | loop principal, junto com outros handlers | isolado por `continue` |
 | autocomplete e `/ajuda` | `make_completer` e bloco de ajuda | cosmético |

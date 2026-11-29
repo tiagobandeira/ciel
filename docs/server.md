@@ -110,13 +110,21 @@ provider no mesmo arquivo. Para guardar os segredos em outro lugar, defina
   (com barra de uso) e o **último limite** que barrou uma chamada — deixando
   claro se foi a cota que você definiu ou o provedor (rate limit/contexto/crédito).
   O painel da sessão (à direita) traz as mesmas cotas em três barras: **sessão**
-  (entrada acumulada), **envio** (último envio contra a janela, com link de
+  (entrada acumulada), **envio** (última chamada contra a janela, com link de
   "nova sessão com resumo" a partir de 85% do envio) e **secundário** (só no
-  perfil local). Avisos em 80%/95%; o bloqueio só acontece no teto da sessão —
-  o turno que cruza termina e o seguinte é que não começa.
+  perfil local). O valor de `envio` é o pico/última chamada (`pico_entrada`) —
+  não a soma dos steps do turno. Avisos em 80%/95%; o bloqueio só acontece no
+  teto da sessão — o turno que cruza termina e o seguinte é que não começa.
   Perto do teto aparece o bloco de limite com duas saídas: **continuar nesta
   sessão** (comprime: resume o que já foi discutido, tira os turnos antigos do
   contexto e zera o contador) ou **começar uma nova** (branch com o resumo).
+- **Fim por limite no chat.** Se o turno/task para por steps esgotados,
+  orçamento de tokens ou contexto acima da janela do provedor, o chat mostra um
+  cartão **⚠ limite atingido** com o valor usado/teto e o botão **abrir ajustes
+  → consumo**. Antes o caso de contexto virava "Ollama não está respondendo" e
+  o de steps voltava como resposta normal — sem dizer onde aumentar. Em
+  Ajustes → consumo o **teto local/nuvem** e os **steps de task** são editáveis
+  (gravam em `ciel_config.json`).
 - **Interface visual.** O `/ui` ainda não renderiza essas perguntas: nele a
   tool segue o comportamento antigo.
 

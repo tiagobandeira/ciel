@@ -100,10 +100,10 @@ Formatos: `.pdf`, `.txt`, `.md` e URLs. → [Fontes](sources.md)
 ### Contexto do modelo (`num_ctx`)
 
 A partir desta versão o Ciel manda `options.num_ctx` em cada chamada ao Ollama,
-com o valor de `contexto.teto_tokens` do `ciel_config.json` (default: 32k no
-perfil local, 128k na nuvem; override por modelo em `por_modelo`). Sem isso
-valia o default do servidor Ollama, que costuma ser bem menor que a janela do
-modelo — e o corte acontecia sem aviso.
+com o valor de `contexto.teto_tokens` do `ciel_config.json` (default: 100k no
+perfil local — `gemma4:cloud` fica em 64k via `por_modelo` — e 128k na nuvem).
+Sem isso valia o default do servidor Ollama, que costuma ser bem menor que a
+janela do modelo — e o corte acontecia sem aviso.
 
 Para conferir/ajustar:
 

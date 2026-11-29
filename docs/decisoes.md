@@ -736,17 +736,27 @@ arquivo.
 ## D-039 — Contexto medido em tokens, por perfil e por modelo
 
 **Decisão:** o teto de contexto sai de `contexto.py` (bloco `contexto` do
-`ciel_config.json`): **32k tokens** no perfil local, **128k** na nuvem, com
-override por modelo (nome exato ou família). `chars_por_token` (3) converte para
-os pontos que ainda cortam em caracteres. A compactação de histórico passa a
-rodar em **todos** os perfis, e o Ollama recebe `options.num_ctx` = teto.
+`ciel_config.json`): **100k tokens** no perfil local (revisado em 29/11/2026;
+era 32k), **128k** na nuvem, com override por modelo (nome exato ou família).
+`chars_por_token` (3) converte para os pontos que ainda cortam em caracteres.
+A compactação de histórico passa a rodar em **todos** os perfis, e o Ollama
+recebe `options.num_ctx` = teto.
 
 **Por quê:** medição real no histórico — "oi" = 13.082 tokens de entrada (system
 + schema de 50+ tools), "valeu" = 13.546 e uma task de 2 steps = 26.7k. O
-prompt fixo come o orçamento antes da conversa; 16k é piso, 32k cobre a task.
-Sem `num_ctx` valia o default do servidor Ollama (bem menor que a janela) e o
-corte acontecia sem aviso; sem compactação no local, cada turno reenviava a
-conversa inteira.
+prompt fixo come o orçamento antes da conversa; 16k é piso, 32k cobria a task
+simples. Sem `num_ctx` valia o default do servidor Ollama (bem menor que a
+janela) e o corte acontecia sem aviso; sem compactação no local, cada turno
+reenviava a conversa inteira.
+
+**Revisão (29/11/2026):** o prompt fixo cresceu para ~24k tokens (system +
+schema de 56 tools) e tasks que leem URLs (notícias) passavam de 32k com
+facilidade — a compactação cortava o começo da task. O default local foi para
+**100k** (é teto, não mínimo: o modelo usa o que precisa) e o `gemma4:cloud`
+ficou em 64k via `por_modelo`, que é o número confortável para modelo local.
+Os steps de task também subiram: **12** local / **15** nuvem
+(`tarefas.max_steps`/`max_steps_nuvem` no config), com o campo `max_steps:` da
+task vencendo os dois.
 
 **Consequência:** o orçamento do histórico é a janela em chars menos 25% de
 reserva (no Ollama, `num_ctx` cobre entrada e saída); `keep_last` 4 no local e 6
@@ -761,7 +771,7 @@ passam a compactar no perfil local. A cota do secundário também foi para token
 
 **Decisão:** separar o que estava junto.
 
-- `teto_tokens` (`contexto.py`) é a janela de **uma** chamada — 32k local,
+- `teto_tokens` (`contexto.py`) é a janela de **uma** chamada — 100k local,
   override por modelo (`gemma4:cloud` 64k), 128k nuvem. É físico: compacta e,
   perto do limite, sugere branch.
 - `cota_sessao_tokens` é o **acumulado de tokens de entrada** da sessão (1M
@@ -770,17 +780,25 @@ passam a compactar no perfil local. A cota do secundário também foi para token
 - a cota do secundário segue a mesma lógica: 1M de entrada por sessão, avisos
   em 80/95% e bloqueio só no teto.
 
-**Por quê:** com `gemma4:cloud` (modelo remoto via Ollama), o 32k não é limite
-de RAM — mas 32k **por sessão** daria dois ou três turnos, porque cada turno
-reenvia system + tools + histórico (13k+). A cota de sessão é sobre **entrada
-acumulada**, não sobre a janela; usar a janela como cota transformava um
-orçamento de custo em bloqueio precoce.
+**Por quê:** com `gemma4:cloud` (modelo remoto via Ollama), o teto não é limite
+de RAM — mas usar o teto **por sessão** daria dois ou três turnos, porque cada
+turno reenvia system + tools + histórico (13k+). A cota de sessão é sobre
+**entrada acumulada**, não sobre a janela; usar a janela como cota transformava
+um orçamento de custo em bloqueio precoce.
 
 **Consequência:** uso persistido em `data/session_usage.json`; o turno que cruza
 o teto termina (não mata trabalho no meio) e o próximo é bloqueado, com saída
 por `/history salvar` e branch. Avisos 80/95 no painel e no SSE; o painel mostra
 sessão, contexto do envio e secundário (só no perfil local). Números antigos em
 chars são convertidos por `chars_por_token`.
+
+**Correção (29/11/2026):** a barra “envio” somava todos os steps do turno
+(`tokens_in`) e comparava com a janela — uma task de 3 chamadas aparecia como
+36k/32k mesmo sem nenhuma chamada ter chegado perto. Agora o painel usa
+`pico_entrada` (última chamada / pico real), separado de `entrada` (cota da
+sessão). Fim por limite (steps/tokens/contexto do provedor) também deixa de ser
+mudo: vira um cartão no chat com atalho para **Ajustes → consumo** e o valor
+editável.
 
 ---
 

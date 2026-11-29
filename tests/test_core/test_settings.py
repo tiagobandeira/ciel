@@ -154,6 +154,35 @@ class TestPerfil:
         assert salvo["web"]["perfil"] == "local"
 
 
+class TestLimites:
+    """Teto de contexto e steps de task editáveis em Ajustes → consumo."""
+
+    def test_leitura_traz_os_limites(self, cliente):
+        d = cliente.get("/api/settings").get_json()["limites"]
+
+        assert d["teto_local"] == 100_000
+        assert d["teto_nuvem"] == 128_000
+        assert d["max_steps"] == 12
+        assert d["max_steps_nuvem"] == 15
+
+    def test_salva_teto_e_steps(self, cliente, tmp_path):
+        r = cliente.put("/api/settings", json={
+            "teto_local": 64_000, "max_steps": 14,
+        })
+
+        assert r.status_code == 200
+        lim = r.get_json()["limites"]
+        assert lim["teto_local"] == 64_000
+        assert lim["max_steps"] == 14
+        salvo = json.loads((tmp_path / "ciel_config.json").read_text(encoding="utf-8"))
+        assert salvo["contexto"]["teto_tokens"]["local"] == 64_000
+        assert salvo["tarefas"]["max_steps"] == 14
+
+    def test_valor_fora_da_faixa_da_400(self, cliente):
+        assert cliente.put("/api/settings", json={"max_steps": 0}).status_code == 400
+        assert cliente.put("/api/settings", json={"teto_local": 10}).status_code == 400
+
+
 class TestProvedor:
     def test_sem_login_da_401(self, cliente, monkeypatch):
         monkeypatch.setattr(server, "_is_authenticated", lambda: False)

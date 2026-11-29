@@ -87,6 +87,7 @@ from textual.widgets.option_list import Option
 
 # ── integração com o loop agêntico ───────────────────────────────────────────
 from agent_loop import run_agent, AgentResult
+from task_defs import max_steps_padrao
 from llm.roles import PERFIL_NUVEM, normalize_perfil
 from tools_registry import load_tools, tools_schema
 from agent_loader import load_agent, filter_tools, filter_mcp_tools, list_agents
@@ -162,7 +163,7 @@ def is_trusted_task_path(task_path, tasks_dir=None) -> bool:
         return False
 
 
-MAX_STEPS_TASK = 9  # +3 vs padrão, igual à CLI
+MAX_STEPS_TASK = 12  # fallback; o valor efetivo vem de task_defs.max_steps_padrao
 
 
 # monitor de sistema — opcionais
@@ -3426,8 +3427,15 @@ class CielTUI(App):
             ))
 
         n_acoes = len(task["acoes"])
+        _task_steps = max_steps_padrao(self.perfil)
+        try:
+            _task_proprio = int(task.get("max_steps") or 0)
+        except (TypeError, ValueError):
+            _task_proprio = 0
+        if _task_proprio > 0:
+            _task_steps = _task_proprio
         self._log_write(msg_system(
-            f"task: {task['nome']}  │  {n_acoes} ações  │  até {MAX_STEPS_TASK} steps",
+            f"task: {task['nome']}  │  {n_acoes} ações  │  até {_task_steps} steps",
             "info",
         ))
 
@@ -3441,7 +3449,7 @@ class CielTUI(App):
             self._store.append_turn(self._session_id, "user", f"/task {task['nome']}", ts_str)
 
         task_prompt = build_task_prompt(task)
-        self._agent_turn(task_prompt, log, max_steps=MAX_STEPS_TASK)
+        self._agent_turn(task_prompt, log, max_steps=_task_steps)
 
     def _open_task_modal(self) -> None:
         from pathlib import Path
@@ -4606,7 +4614,6 @@ class CielTUI(App):
     @work(thread=True)
     def _build_turn(self, process, user_text: str, log: RichLog) -> None:
         """Executa um processo nativo do build dentro da TUI."""
-        from agent_loop import MAX_STEPS_TASK, MAX_STEPS_TASK_NUVEM
         from board import BoardStore
         from multitask.flow import build_board, load_flow
         from multitask.runner import run_board
@@ -4747,11 +4754,7 @@ class CielTUI(App):
                 session_id=(
                     str(self._session_id) if self._session_id else None
                 ),
-                max_steps_per_task=(
-                    MAX_STEPS_TASK_NUVEM
-                    if self.perfil == PERFIL_NUVEM
-                    else MAX_STEPS_TASK
-                ),
+                max_steps_per_task=max_steps_padrao(self.perfil),
                 mcp_manager=self._mcp_manager,
                 callbacks=callbacks,
                 on_event=on_event,

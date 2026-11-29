@@ -443,6 +443,20 @@ body {
   font-size: 11px; color: var(--muted); text-align: center;
 }
 
+/* Aviso de limite no chat: cartão com botão para Ajustes → consumo. */
+.msg.sys.limit-notice { max-width: 560px; width: 100%; }
+.msg.sys.limit-notice .msg-bubble {
+  text-align: left;
+  padding: 10px 12px;
+  border: 1px solid var(--warn);
+  background: var(--warn-dim);
+  border-radius: var(--radius);
+}
+.limit-titulo { color: var(--warn); font-weight: 600; font-size: 11px; }
+.limit-texto  { color: var(--text2); font-size: 11px; line-height: 1.5; margin: 4px 0 8px; }
+.limit-texto code { font-family: var(--font-mono); font-size: 10px; color: var(--accent); }
+.limit-btn { font-size: 10px; padding: 3px 10px; }
+
 .msg-label {
   font-size: 10px;
   font-weight: 500;
@@ -2124,6 +2138,25 @@ body {
 .sett-info-row { display: grid; grid-template-columns: 90px 1fr; gap: 10px; align-items: baseline; }
 .sett-info-row > span { color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: .05em; }
 .sett-info-row code { word-break: break-all; }
+
+.sett-edit-row {
+  display: grid;
+  grid-template-columns: 1fr 78px auto;
+  gap: 8px;
+  align-items: center;
+}
+.sett-edit-row > span { color: var(--muted); font-size: 10px; }
+.sett-edit-row input {
+  width: 78px;
+  padding: 3px 6px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text);
+  background: var(--surface2);
+  border: 1px solid var(--border2);
+  border-radius: var(--radius);
+}
+.sett-save { font-size: 10px; padding: 3px 8px; }
 .sett-links { display: flex; gap: 16px; }
 
 /* consumo: cota do secundário e orçamento de contexto */

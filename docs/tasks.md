@@ -48,7 +48,8 @@ resultado esperado: o que deve ser entregue ao final
 - Sem `[tool:]`, o agente escolhe a tool mais adequada
 - `objetivo` e `resultado esperado` são opcionais mas ajudam o agente
 - `grupo` é opcional — omitir usa o comportamento padrão (uma chamada ao modelo por ação)
-- `max_steps` é opcional — sem ele, a task usa o teto global (9 no `/task`).
+- `max_steps` é opcional — sem ele, a task usa o teto global do
+  `ciel_config.json` (bloco `tarefas`: **12** no local, **15** na nuvem).
   Use para tasks simples que não precisam de tantas leituras.
 - `grupo` e `max_steps` valem tanto no perfil local quanto no nuvem; o
   `/task` do nuvem usa o mesmo `task_runner` (com model_client).
@@ -94,10 +95,14 @@ Se mais de uma task corresponder ao nome buscado, o agente lista as candidatas e
 
 ## Steps
 
-Tasks usam `MAX_STEPS_TASK` (padrão: 9 steps) em vez dos 6 do loop normal.
-Os 3 steps extras cobrem a margem de leitura de URLs, retries e etapas extras do fluxo.
+Tasks usam `tarefas.max_steps` do `ciel_config.json` (padrão: **12** local /
+**15** nuvem) em vez dos 6 do loop normal. O campo `max_steps:` da task vence
+esse valor. Os steps extras cobrem a margem de leitura de URLs, retries e
+etapas de fluxo (a task de notícias, por exemplo, gasta 8–9 só nas buscas e
+leituras).
 
-Se os steps se esgotarem e faltar uma tool, o auto tool é acionado normalmente.
+Se os steps se esgotarem, o chat mostra um aviso de limite com atalho para
+**Ajustes → consumo**, onde o valor pode ser aumentado.
 
 Quando `grupo` está definido, ações de fila não consomem steps — todas as chamadas
 à mesma tool dentro de um bloco contíguo rodam dentro do mesmo step.
