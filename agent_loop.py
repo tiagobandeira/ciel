@@ -365,6 +365,42 @@ def _execute_read_batch(
     return "\n\n".join(parts)
 
 
+def _ctx_bucket(need: int) -> int:
+    """
+    Arredonda o num_ctx para cima em degraus fixos.
+
+    O Ollama recarrega o modelo quando o num_ctx muda. Sem isso, cada turno
+    com 9.883 e depois 9.955 tokens de contexto forçava um reload; os degraus
+    mantêm a janela estável entre turnos.
+    """
+    for bucket in (4096, 8192, 12288, 16384, 24576, 32768, 49152, 65536, 100000):
+        if need <= bucket:
+            return bucket
+    return need
+
+
+def _local_ollama_timeout() -> float:
+    """
+    Timeout do modelo local.
+
+    O load do modelo na RAM + processamento do prompt pode passar de 120s em
+    CPU. O default agora é 600s e `local_timeout` no ciel_config.json manda.
+    """
+    try:
+        from llm.roles import read_config
+        return float(read_config().get("local_timeout") or 600)
+    except Exception:
+        return 600.0
+
+
+def _local_ollama_keepalive() -> str:
+    try:
+        from llm.roles import read_config
+        return str(read_config().get("local_keep_alive") or "30m")
+    except Exception:
+        return "30m"
+
+
 def _call_model(messages: list, model: str, ollama_url: str,
                 num_ctx: int | None = None) -> tuple[str, int, int]:
     """
@@ -378,7 +414,12 @@ def _call_model(messages: list, model: str, ollama_url: str,
     chamada — sem ele, vale o default do servidor (que costuma ser bem menor
     que a janela do modelo).
     """
-    result = OllamaClient(ollama_url, timeout=120, num_ctx=num_ctx).chat(messages, model=model)
+    result = OllamaClient(
+        ollama_url,
+        timeout=_local_ollama_timeout(),
+        num_ctx=num_ctx,
+        keep_alive=_local_ollama_keepalive(),
+    ).chat(messages, model=model)
     return result.as_tuple()
 
 
@@ -422,8 +463,20 @@ def _build_system_prompt(
     profile: str = "local",
 ) -> str:
     core_prompt = ""
-    core_name = "core_build.md" if profile == PERFIL_NUVEM else "core_prompt.md"
+    if profile == PERFIL_NUVEM:
+        core_name = "core_build.md"
+    else:
+        # perfil local: prompt enxuto por padrão (o core completo tem ~9k
+        # chars de regras de tool creation/tasks que pesam no primeiro load)
+        try:
+            from agent_loader import local_enxuto_enabled
+            core_name = "core_local.md" if local_enxuto_enabled() else "core_prompt.md"
+        except Exception:
+            core_name = "core_local.md"
     core_path = Path("system") / core_name
+    local_path = Path("system") / "core_local.md"
+    if not core_path.exists() and profile != PERFIL_NUVEM and local_path.exists():
+        core_path = local_path
     if not core_path.exists():          # fallback: instalação sem o arquivo
         core_path = Path("system/core_prompt.md")
     if core_path.exists():
@@ -750,10 +803,23 @@ def run_agent(
                 to_openai_tools(schema)
                 if native_tools_enabled and schema else None
             )
+            # O Ollama aloca KV cache proporcional ao num_ctx. Pedir 100k
+            # para um prompt de 13k fazia o modelo pequeno gastar vários GB
+            # e estourar o timeout no load. A janela acompanha o prompt real,
+            # com margem para a resposta, e nunca passa do teto configurado.
+            _prompt_chars = sum(
+                len(str(m.get("content", ""))) + len(str(m.get("tool_calls", "")))
+                for m in messages
+            )
+            _prompt_tokens = _prompt_chars // max(1, _cpt)
+            _num_ctx_call = min(
+                _teto,
+                max(4096, _ctx_bucket(int(_prompt_tokens * 1.2) + 4096)),
+            )
             completion = _chat_completion_result(
                 model_client, messages, model, ollama_url,
                 tools=native_schema,
-                num_ctx=_teto,
+                num_ctx=_num_ctx_call,
             )
             raw, t_in, t_out = completion.as_tuple()
             total_in  += t_in
@@ -777,6 +843,7 @@ def run_agent(
             # virava um erro genérico de conexão.
             detalhe = str(e)
             resposta = getattr(e, "response", None)
+            status = getattr(resposta, "status_code", None) if resposta is not None else None
             if resposta is not None:
                 try:
                     corpo = (resposta.text or "").strip()
@@ -784,7 +851,12 @@ def run_agent(
                     corpo = ""
                 if corpo:
                     detalhe = f"{detalhe} — {corpo[:1000]}"
-            msg = f"Erro de conexão com {target}: {detalhe}"
+            if status:
+                # 401/402/403/429 não são "conexão": são o provider recusando
+                # a chamada. A mensagem precisa dizer isso.
+                msg = f"Erro do provedor de modelo (HTTP {status}) com {target}: {detalhe}"
+            else:
+                msg = f"Erro de conexão com {target}: {detalhe}"
             _call(on_error, "connection", detalhe)
             return _mk("error", msg, steps=step)
         finally:
@@ -999,15 +1071,21 @@ def run_agent(
                 # reload automático após criação de tool
                 if tool_name in ("create_tool", "create_temp_tool") and "Erro" not in str(feedback):
                     from tools_registry import load_tools, tools_schema
-                    from agent_loader import filter_tools, filter_mcp_tools
+                    from agent_loader import filter_tools, filter_mcp_tools, filter_local_tools
                     all_updated = load_tools()
+                    new_tools = filter_tools(all_updated, agent_info.get("allowed_tools"))
+                    if profile == PERFIL_LOCAL:
+                        new_tools = filter_local_tools(new_tools, agent_info)
                     tools.clear()
-                    tools.update(filter_tools(all_updated, agent_info.get("allowed_tools")))
+                    tools.update(new_tools)
                     if mcp_manager is not None:
-                        tools.update(filter_mcp_tools(
+                        mcp_tools = filter_mcp_tools(
                             mcp_manager.all_tools(),
                             agent_info.get("allowed_mcp_servers"),
-                        ))
+                        )
+                        if profile == PERFIL_LOCAL:
+                            mcp_tools = filter_local_tools(mcp_tools, agent_info)
+                        tools.update(mcp_tools)
                     if profile == PERFIL_NUVEM:
                         tools.pop("secondary_model", None)
                     schema.clear()
@@ -1017,11 +1095,14 @@ def run_agent(
 
                 # reload automático após adicionar servidor MCP
                 if tool_name == "mcp_add_server" and mcp_manager is not None and "conectado" in str(feedback):
-                    from agent_loader import filter_mcp_tools
-                    tools.update(filter_mcp_tools(
+                    from agent_loader import filter_mcp_tools, filter_local_tools
+                    mcp_tools = filter_mcp_tools(
                         mcp_manager.all_tools(),
                         agent_info.get("allowed_mcp_servers"),
-                    ))
+                    )
+                    if profile == PERFIL_LOCAL:
+                        mcp_tools = filter_local_tools(mcp_tools, agent_info)
+                    tools.update(mcp_tools)
                     if profile == PERFIL_NUVEM:
                         tools.pop("secondary_model", None)
                     schema.clear()

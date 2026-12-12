@@ -90,7 +90,7 @@ from agent_loop import run_agent, AgentResult
 from task_defs import max_steps_padrao
 from llm.roles import PERFIL_NUVEM, normalize_perfil
 from tools_registry import load_tools, tools_schema
-from agent_loader import load_agent, filter_tools, filter_mcp_tools, list_agents
+from agent_loader import load_agent, filter_tools, filter_mcp_tools, filter_local_tools, list_agents
 from tool_dispatch import UNSAFE_TOOLS, filter_unsafe, get_path_checks
 from workspace import get_workspace, init_workspace
 from history_store import HistoryStore, DB_PATH
@@ -1646,9 +1646,12 @@ class ConnectModal(ModalScreen):
         if self._selected is None:
             return
         from trust.secrets import secrets as _sm
+        from llm.client import normalize_openai_base
 
         pid      = self._selected["id"]
-        base_url = self.query_one("#connect-input-url",   Input).value.strip()
+        base_url = normalize_openai_base(
+            self.query_one("#connect-input-url", Input).value.strip()
+        )
         model    = self.query_one("#connect-input-model", Input).value.strip()
         needs_key = self._selected.get("needs_key", True)
         api_key  = (
@@ -2696,7 +2699,7 @@ class CielTUI(App):
 
     # ── estado ────────────────────────────────────────────────────────────────
     current_agent: reactive[str]  = reactive("general")
-    current_model: reactive[str]  = reactive("gemma4:cloud")
+    current_model: reactive[str]  = reactive("")
     safe_mode:     reactive[bool] = reactive(False)
     input_hist:    list[str]      = []
     hist_cursor:   int            = -1
@@ -2723,8 +2726,8 @@ class CielTUI(App):
     def __init__(
         self,
         initial_agent: str = "general",
-        initial_model: str = "gemma4:cloud",
-        initial_perfil: str = "local",
+        initial_model: str = "",
+        initial_perfil: str = "nuvem",
         initial_modo: str = "chat",
         safe_mode: bool = False,
         **kwargs,
@@ -2740,6 +2743,7 @@ class CielTUI(App):
         self._subagent_cancel     = None
         self.safe_mode            = safe_mode
         self._trust_tool_creation = False  # True após o usuário escolher "auto"
+        self._startup_notice      = ""
         self._configure_perfil(initial_perfil, initial_model)
         if self.modo == "build" and self.perfil != PERFIL_NUVEM:
             self.modo = "chat"
@@ -2748,41 +2752,43 @@ class CielTUI(App):
         """
         Resolve o perfil da sessão e ajusta o cliente do orquestrador.
         Retorna "" em sucesso ou uma mensagem de aviso.
+
+        Usa o mesmo runtime da CLI: se o Ollama não responder, cai para o
+        provider de nuvem configurado; sem nenhum dos dois, avisa com as
+        instruções de `/connect`.
         """
-        from llm.roles import load_roles
+        from llm import runtime as llm_runtime
 
         perfil = normalize_perfil(perfil)
-        local_model = local_model or self._local_model or "gemma4:cloud"
-        try:
-            roles = load_roles(local_model, perfil=perfil)
-        except Exception as exc:
+        local_model = local_model or self._local_model or ""
+
+        res = llm_runtime.resolve_profile(
+            local_model, perfil, allow_autostart=True,
+        )
+        self._startup_notice = "\n".join(res.notices)
+
+        if res.needs_setup:
             self.perfil = "local"
             self._model_client = None
             self.current_model = local_model
             self._model_label = local_model
-            return f"não foi possível resolver o perfil: {exc}"
+            hint = "" if res.reason == "cloud_not_configured" else " | use /connect para a nuvem"
+            return " | ".join(res.notices[:2]) + hint
 
-        if roles.perfil == PERFIL_NUVEM:
-            spec = roles.orchestrator
-            if spec is None or spec.is_local:
-                self.perfil = "local"
-                self._model_client = None
-                self.current_model = local_model
-                self._model_label = local_model
+        self.perfil = res.perfil
+        self._model_client = res.client
+        if res.perfil == PERFIL_NUVEM and res.spec is not None:
+            self.current_model = res.spec.model
+        else:
+            self.current_model = res.local_model or local_model
+        self._model_label = res.label
+        if res.mode == "fallback":
+            if res.health is not None and not res.health.ok:
                 return (
-                    "perfil nuvem exige provider secundário configurado "
-                    "(use /connect); mantendo local."
+                    f"modelo local recusou a chamada ({res.health.label}) — "
+                    f"usando a nuvem."
                 )
-            self.perfil = PERFIL_NUVEM
-            self._model_client = spec.client()
-            self.current_model = spec.model
-            self._model_label = spec.label
-            return ""
-
-        self.perfil = "local"
-        self._model_client = None
-        self.current_model = local_model
-        self._model_label = local_model
+            return "Ollama indisponível — usando a nuvem até ele voltar."
         return ""
 
     # ── compose ───────────────────────────────────────────────────────────────
@@ -2852,6 +2858,8 @@ class CielTUI(App):
         all_tools = load_tools()
         tools = filter_tools(all_tools, self._agent_info.get("allowed_tools"))
         tools = filter_unsafe(tools, self.safe_mode)
+        if self.perfil == PERFIL_LOCAL:
+            tools = filter_local_tools(tools, self._agent_info)
         if self.perfil == PERFIL_NUVEM:
             tools.pop("secondary_model", None)
 
@@ -3140,7 +3148,10 @@ class CielTUI(App):
             self._log_write(msg_system(
                 f"orquestrador cloud: {self._model_label}", "ok"))
         else:
-            self._log_write(msg_system("Ollama em localhost:11434", "ok"))
+            self._log_write(msg_system(
+                f"Ollama · {self.current_model}", "ok"))
+        if self._startup_notice:
+            self._log_write(msg_system(self._startup_notice, "warn"))
         self._log_write(msg_system(
             f"{len(self._tools)} ferramentas ativas — F1 para listar", "info"))
         self._log_write(msg_system(
@@ -3959,6 +3970,11 @@ class CielTUI(App):
                 self._local_model = parts[1]
                 if self.perfil == "local":
                     self.current_model = parts[1]
+                    try:
+                        from trust.model_manager import save_local_model
+                        save_local_model(parts[1])
+                    except Exception:
+                        pass
                 self.query_one("#top-bar",    TopBar).update_state(model=self.current_model)
                 self.query_one("#info-panel", InfoPanel).update_state(model=self.current_model)
                 self._log_write(msg_system(f"modelo local trocado para '{parts[1]}'", "ok"))
@@ -4429,6 +4445,8 @@ class CielTUI(App):
         new_tools = load_tools()
         filtered  = filter_tools(new_tools, self._agent_info.get("allowed_tools"))
         filtered  = filter_unsafe(filtered, self.safe_mode)
+        if self.perfil == PERFIL_LOCAL:
+            filtered = filter_local_tools(filtered, self._agent_info)
         if self.perfil == PERFIL_NUVEM:
             filtered.pop("secondary_model", None)
         self._tools  = filtered
@@ -4936,6 +4954,8 @@ class CielTUI(App):
             new_tools = load_tools()
             filtered  = filter_tools(new_tools, self._agent_info.get("allowed_tools"))
             filtered  = filter_unsafe(filtered, self.safe_mode)
+            if self.perfil == PERFIL_LOCAL:
+                filtered = filter_local_tools(filtered, self._agent_info)
             changed = set(filtered) != {
                 k for k in self._tools
                 if not (k.startswith("mcp_") and "__" in k)

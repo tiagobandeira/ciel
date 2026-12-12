@@ -34,8 +34,9 @@ WhatsApp.
 
 ## Instalação
 
-**Requisitos:** Python 3.10+, [Ollama](https://ollama.com) rodando (perfil
-local) ou um provider configurado, e Git (opcional).
+**Requisitos:** Python 3.10+ e um provider de nuvem configurado (padrão), **ou**
+[Ollama](https://ollama.com) para usar o perfil local. O perfil local só roda
+quando você pede; a nuvem é o padrão. Git é opcional.
 
 ```bash
 # 1. Ambiente virtual (recomendado — o agente pode instalar pacotes)
@@ -51,13 +52,15 @@ source venv/bin/activate
 # 2. Dependências
 pip install -r requirements.txt
 
-# 3. Confirme que o Ollama está rodando e baixe um modelo
+# 3. Opcional — só para o perfil local
 ollama list
-ollama pull gemma4:e2b-it-qat
+ollama pull gemma3:1b
 ```
 
-O modelo padrão é o `gemma4:cloud` (via Ollama, exige login uma vez no site do
-Ollama). Qualquer modelo local do `ollama list` serve com `--model`.
+O padrão é o perfil **nuvem** com o provider configurado (`/connect`). Para o
+local, o Ciel usa o último `local_model` salvo ou o primeiro modelo local
+instalado; nunca assume um `:cloud` remoto. Qualquer modelo do `ollama list`
+serve com `--model`.
 
 A TUI é opcional e tem uma dependência extra:
 
@@ -71,9 +74,13 @@ dependências de `requirements-extras.txt`.
 > Primeira vez? Siga o **[tutorial passo a passo](docs/tutorial.md)** — do zero
 > ao primeiro chat, com resolução de problemas.
 
-Ao iniciar, o Ciel valida o Ollama e o modelo (erro bloqueante) e avisa sobre
-modelo secundário e tools opcionais sem dependência. Os detalhes estão no
-[tutorial](docs/tutorial.md#o-que-o-ciel-verifica-ao-iniciar).
+Ao iniciar, o Ciel abre no perfil **nuvem** e não toca no Ollama. Ao entrar no
+perfil local (`--perfil local` ou `/perfil local`), ele sonda o Ollama e tenta
+subir o serviço, se preciso. Se o modelo local não responder, usa o provider de
+nuvem já configurado e segue; sem nenhum provider, mostra como configurar e
+oferece o `/connect`. O Ollama é reconhecido de novo sem reiniciar a sessão.
+Detalhes em
+[modelo secundário](docs/secondary-model.md#fallback-automático-quando-o-ollama-não-está-disponível).
 
 ---
 
@@ -87,8 +94,8 @@ python ciel.py                             # TUI (se instalada) ou CLI
 python ciel.py --cli                       # força CLI
 python ciel.py --tui                       # força TUI
 python ciel.py --agent dev_helper          # persona específica
-python ciel.py --model gemma4:e2b-it-qat   # modelo local
-python ciel.py --perfil nuvem              # orquestrador no provider de API
+python ciel.py --perfil local --model gemma3:1b   # modelo local (opt-in)
+python ciel.py --perfil nuvem                     # padrão: provider de API
 python ciel.py --modo build                # construção com processos nativos
 python ciel.py --safe                      # sem tools de execução arbitrária
 python ciel.py --cli --task tasks/minha_task.md   # task headless
@@ -105,6 +112,7 @@ python ciel.py --cli --task tasks/minha_task.md   # task headless
 | `--auto` | não pede confirmação para criação de tools (só CLI) |
 | `--task <arquivo.md>` | executa a task e sai (só CLI) |
 | `--list-agents` | lista personas e sai (só CLI) |
+| `--connect` | configura um provider de nuvem e sai (só CLI; não exige Ollama) |
 | `--reset-password` | nova senha do server web (`--sim` dispensa confirmação) |
 
 > Com a TUI instalada, flags só-CLI precisam de `--cli` explícito. `--modo
@@ -320,24 +328,48 @@ agente tem sua própria base. → [docs/sources.md](docs/sources.md)
 
 | Perfil | Orquestrador | Quando usar |
 |---|---|---|
-| `local` (padrão) | Ollama (`--model`) | offline, hardware próprio |
-| `nuvem` | provider configurado com `/connect` | contexto maior, build, sem GPU |
+| `nuvem` (padrão) | provider configurado com `/connect` | dia a dia, contexto maior, build, sem GPU |
+| `local` | Ollama (`--model` / último `local_model`) | offline, hardware próprio; carregar modelo na RAM é bloqueante |
 
 - `--perfil` / `/perfil` trocam o orquestrador da sessão; o padrão vem de
-  `"perfil"` em `ciel_config.json`.
+  `"perfil"` em `ciel_config.json`, e sem essa chave o padrão é **nuvem**.
+  O perfil local só roda quando você pede — ele carrega o modelo na RAM.
+- O último modelo local escolhido fica em `"local_model"` no
+  `ciel_config.json`; sem ele, o Ciel usa o primeiro modelo local disponível
+  (nunca um `:cloud` remoto).
+- No perfil local, `"local_enxuto": true` (padrão) usa prompt curto + ~18 tools
+  essenciais para o modelo pequeno não demorar minutos no primeiro turno;
+  `local_timeout` (600s) e `local_keep_alive` (30m) ajudam no load. Com
+  GPU/máquina forte, `"local_enxuto": false` libera o prompt/tools completos.
+- Se o Ollama/modelo local não responder, o perfil `local` cai
+  automaticamente para o provider de nuvem configurado — sem reiniciar.
+  Modelos remotos `:cloud` que aparecem no `ollama list` mas devolvem
+  `HTTP 402` também disparam o fallback. Sem provider, o Ciel mostra o passo
+  a passo e oferece o `/connect` (`python ciel.py --connect` funciona até sem
+  modelo local). Desligue com `"fallback_nuvem": false`.
+- **`/model` é contextual:** no perfil local lista os modelos do Ollama
+  instalados na máquina; no perfil nuvem/fallback lista os providers
+  conectados. No fallback, `/model --local` abre os modelos do Ollama para
+  voltar ao local. No local, `/connect` configura o provider da tool
+  `secondary_model`; na nuvem, ele vira o orquestrador.
 - No perfil `nuvem`, o modelo da API é o principal: a tool `secondary_model`
   não é usada.
 - O **modelo secundário** é opcional no perfil local: o orquestrador delega
   tarefas complexas via tool `secondary_model`. Configure de dentro do Ciel:
 
 ```text
-/connect        # provider, URL, modelo e chave (a chave nunca é exibida)
-/model          # ativa o provider conectado
+/connect        # provider, URL, modelo e chave (salva e ativa)
+/model          # local: modelos do Ollama · nuvem: providers conectados
+/perfil nuvem   # usa o provider ativo como orquestrador
 ```
 
 A chave fica em `~/.ciel/secrets.json`, fora do repositório; `ciel_config.json`
 guarda só o provider ativo. Funciona com NVIDIA Build, OpenRouter, OpenAI e
 qualquer endpoint OpenAI-compatible.
+
+> A URL base é a raiz versionada (`https://integrate.api.nvidia.com/v1`), sem
+> `/chat/completions`; se você colar o endpoint completo, o `/connect`
+> normaliza antes de salvar.
 
 Perfil não é modo: `nuvem` é *quem executa*; `build` é *como executa*. →
 [docs/processos.md](docs/processos.md) ·

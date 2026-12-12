@@ -121,7 +121,7 @@ ollama list
 
 Para usar esse modelo no Ciel:
 ```bash
-python ciel.py --model gemma4:e2b-it-qat
+python ciel.py --cli --perfil local --model gemma4:e2b-it-qat
 ```
 
 > Modelos locais não precisam de internet após o download e não têm limite de uso.  
@@ -130,9 +130,12 @@ python ciel.py --model gemma4:e2b-it-qat
 </details>
 
 <details>
-<summary>Opção B — gemma4:cloud (gratuito, via Ollama, requer cadastro)</summary>
+<summary>Opção B — gemma4:cloud (via Ollama, pode exigir plano)</summary>
 
-O **gemma4:cloud** é o modelo Gemma 4 de 31B da Google, disponível gratuitamente via Ollama com cadastro. É o modelo padrão do Ciel e oferece desempenho superior sem precisar de hardware potente.
+O **gemma4:cloud** roda nos servidores do ollama.com e pode exigir conta/plano.
+Ele **não é mais o padrão do Ciel**: o padrão agora é o perfil nuvem com um
+provider configurado. Se a conta não tiver acesso, a chamada devolve
+`HTTP 402` e o Ciel cai para a nuvem configurada ou pede outro modelo local.
 
 **Como ativar:**
 
@@ -142,13 +145,14 @@ O **gemma4:cloud** é o modelo Gemma 4 de 31B da Google, disponível gratuitamen
 ollama run gemma4:cloud
 ```
 3. O Ollama vai abrir uma página no navegador pedindo autorização — confirme
-4. Pronto, o modelo estará disponível
+4. Pronto, o modelo estará disponível (se o plano permitir)
 
-O limite de requisições gratuitas se renova periodicamente e é generoso para uso agêntico — tarefas com ferramentas consomem bem menos do que parece.
+O limite gratuito pode mudar; para uso offline prefira um modelo local
+(Opção A) e para uso diário prefira o perfil nuvem com `/connect`.
 
-Para usar no Ciel (já é o padrão):
+Para usar no Ciel, entre no perfil local e escolha o modelo:
 ```bash
-python ciel.py
+python ciel.py --cli --perfil local --model gemma4:cloud
 ```
 
 </details>
@@ -234,7 +238,7 @@ Você verá o banner do Ciel e o prompt de entrada. Digite qualquer mensagem e p
 
 ```bash
 # Usar um modelo local específico
-python ciel.py --model gemma4:e2b-it-qat
+python ciel.py --cli --perfil local --model gemma4:e2b-it-qat
 
 # Modo seguro (sem execução de scripts)
 python ciel.py --safe
@@ -252,14 +256,21 @@ python ciel.py --list-agents
 
 Antes do primeiro prompt, a CLI faz algumas checagens:
 
-- **Ollama inacessível** ou **modelo não encontrado** → erro bloqueante, com
-  instruções para resolver.
+- **Perfil nuvem (padrão)** → não sonda nem inicia o Ollama; usa o provider
+  configurado por `/connect`.
+- **Perfil local** (`--perfil local`/`/perfil local`) → sonda o Ollama e tenta
+  subir o `ollama serve`; se não conseguir, usa o provider de nuvem já
+  configurado (fallback automático). Sem provider, mostra as instruções e
+  oferece o `/connect` na hora.
 - **Modelo secundário não configurado** → aviso informativo abaixo do banner;
   não bloqueia o uso.
 - **Tool opcional sem a dependência instalada** → aviso com contagem e o
   caminho `/tools-extras` (veja também `requirements-extras.txt`).
 - **Tool em `tools/temp/` com nome de uma tool permanente** → aviso; a versão
   de `tools/` tem prioridade e a de `temp/` fica inerte.
+
+> No perfil local, o Ollama que voltar depois do Ciel aberto é reconhecido
+> sozinho no turno seguinte — não precisa sair e entrar de novo.
 
 ---
 
@@ -280,6 +291,40 @@ O serviço do Ollama não está rodando.
 
 - **Windows/macOS:** procure o ícone do Ollama na bandeja do sistema e inicie
 - **Linux:** abra um terminal separado e rode `ollama serve`
+
+Se houver um provider de nuvem configurado, o Ciel segue com ele
+automaticamente. Para configurar um agora, rode `/connect` ou
+`python ciel.py --connect`.
+
+</details>
+
+<details>
+<summary>Erro 403/401 do provider de nuvem</summary>
+
+A API key do provider foi recusada (expirada, revogada ou de outra conta).
+Rode `/connect`, escolha o mesmo provider e cole a chave nova. Se já tiver
+outro provider conectado, `/model` lista e ativa outro sem reiniciar.
+
+Também confira a URL base: ela deve ser a raiz versionada
+(`https://integrate.api.nvidia.com/v1`), **não** o endpoint completo
+(`.../v1/chat/completions`). O `/connect` normaliza isso automaticamente.
+
+</details>
+
+<details>
+<summary>O modelo aparece no "ollama list", mas a chamada dá HTTP 402/401</summary>
+
+Modelos `:cloud` (ex.: `gemma4:cloud`) rodam nos servidores do ollama.com e
+podem exigir conta/plano. Eles continuam aparecendo na lista mesmo quando a
+conta não tem crédito. O Ciel faz uma chamada mínima e, se receber 402/401,
+cai automaticamente para o provider de nuvem configurado.
+
+Para resolver no local:
+
+- escolha outro modelo instalado: `/model --local` (ou `/perfil local`, depois
+  `/model`) ou `python ciel.py --cli --perfil local --model <nome>`;
+- ou baixe um modelo local: `ollama pull gemma3:1b`;
+- ou use a nuvem de vez: `/perfil nuvem`.
 
 </details>
 
@@ -312,8 +357,11 @@ Execute esse comando uma vez e tente ativar novamente. O `-Scope CurrentUser` ga
 <details>
 <summary>O modelo demora muito para responder</summary>
 
-Modelos locais dependem do hardware da máquina. O `gemma4:e2b-it-qat` é otimizado para rodar em máquinas comuns, mas em hardware mais limitado pode ser lento.  
-Nesse caso, considere usar o **gemma4:cloud** (Opção B do Passo 3) que roda nos servidores da Google gratuitamente.
+Modelos locais dependem do hardware da máquina e do tempo de carregamento na
+RAM. Em hardware mais limitado pode ser lento — e o `gemma4:cloud` pode exigir
+plano. Nesse caso, use o perfil nuvem com um provider configurado
+(`/connect` → NVIDIA Build/OpenRouter) ou escolha um modelo local menor com
+`/model`.
 
 </details>
 

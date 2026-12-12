@@ -36,6 +36,15 @@ A tela é organizada em três regiões principais:
 | `/preview` | Lista ou encerra previews locais |
 | `/sair` | Encerra a aplicação |
 
+> A TUI inicia no perfil **nuvem** por padrão. `/perfil local` carrega o
+> modelo local (último `local_model` salvo ou o primeiro disponível) e pode
+> demorar, porque o modelo entra na RAM.
+
+> Se você trocar para `/perfil local` e o Ollama/modelo não responder, a TUI
+> avisa e mantém o fallback de nuvem, se houver provider configurado. Sem
+> provider, o log mostra as instruções de `/connect`; `/perfil` exibe o status
+> do Ollama.
+
 ## Modo build
 
 Build exige perfil `nuvem`:

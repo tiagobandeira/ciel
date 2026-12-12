@@ -1401,6 +1401,8 @@ def api_settings_save():
         pid, _, modelo = chave.partition(":")
         entrada = sm.load_provider(pid, modelo) or {}
         base    = str(entrada.get("base_url") or "").strip()
+        from llm.client import normalize_openai_base
+        base    = normalize_openai_base(base)
         modelo  = str(entrada.get("model") or modelo).strip()
         if not base or not modelo:
             return jsonify({
@@ -1481,6 +1483,9 @@ def api_settings_provider():
         return jsonify({"error": "provider inválido"}), 400
     if base_url and not base_url.lower().startswith(("http://", "https://")):
         return jsonify({"error": "base_url inválida"}), 400
+
+    from llm.client import normalize_openai_base
+    base_url = normalize_openai_base(base_url)
 
     needs_key = next(
         (bool(p.get("needs_key", True)) for p in _catalogo_providers() if p["id"] == pid),

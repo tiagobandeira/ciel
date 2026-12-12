@@ -210,6 +210,11 @@ def _read_config(config_path: str | Path | None) -> dict:
         return {}
 
 
+def read_config(config_path: str | Path | None = None) -> dict:
+    """Leitura pública de `ciel_config.json` (nunca levanta)."""
+    return _read_config(config_path)
+
+
 def _default_secrets():
     try:
         from trust.secrets import secrets
@@ -411,6 +416,65 @@ def _spec_from_entry(
 
 # ── API principal ─────────────────────────────────────────────────────────
 
+def list_configured_specs(
+    *,
+    config_path: str | Path | None = None,
+    secrets_manager=None,
+    env: dict | None = None,
+) -> list[ModelSpec]:
+    """
+    Lista os providers de nuvem já conectados (secrets.json), prontos para uso.
+
+    Serve de fallback quando o `ciel_config.json` ainda não tem um
+    `provider_id` ativo, mas o usuário já rodou `/connect`. Só devolve
+    entradas com base_url/model e chave resolvível (ou provider local sem
+    chave, como o 9router).
+
+    A ordem é a de `secrets.list_providers()` (alfabética); quem escolhe o
+    preferido é `llm/runtime.py`.
+    """
+    cfg = _read_config(config_path)
+    sm  = secrets_manager if secrets_manager is not None else _default_secrets()
+
+    local = ModelSpec(
+        role="",
+        provider="ollama",
+        model=(cfg.get("local_model") or DEFAULT_LOCAL_MODEL),
+        base_url=cfg.get("ollama_url") or DEFAULT_OLLAMA_BASE,
+    )
+
+    list_fn = getattr(sm, "list_providers", None) if sm is not None else None
+    try:
+        keys = list_fn() if callable(list_fn) else []
+    except Exception:
+        keys = []
+
+    specs: list[ModelSpec] = []
+    seen: set[tuple[str, str, str]] = set()
+    for key in keys or []:
+        provider, _, model = str(key).partition(":")
+        provider = provider.strip()
+        model    = model.strip()
+        if not provider or provider.lower() in _LOCAL_PROVIDERS:
+            continue
+        spec = _spec_from_entry(
+            "",
+            {"provider": provider, "model": model},
+            cfg=cfg,
+            local=local,
+            secrets_manager=sm,
+            env=env,
+        )
+        if spec is None or spec.is_local:
+            continue
+        signature = (spec.provider, spec.model, spec.base_url)
+        if signature in seen:
+            continue
+        seen.add(signature)
+        specs.append(spec)
+    return specs
+
+
 def load_roles(
     local_model: str = DEFAULT_LOCAL_MODEL,
     *,
@@ -419,12 +483,17 @@ def load_roles(
     ollama_url: str | None = None,
     env: dict | None = None,
     perfil: str | None = None,
+    secondary_override: ModelSpec | None = None,
 ) -> RoleConfig:
     """
     Resolve todos os papéis para a sessão.
 
     `perfil` sobrescreve o `perfil` do config (usado por um fluxo que declara
     `perfil: nuvem` sem exigir mudar o `ciel_config.json`).
+
+    `secondary_override` permite injetar um provider de nuvem já resolvido
+    (usado pelo fallback automático quando o config ainda não tem um
+    `provider_id` ativo, mas há credenciais conectadas).
 
     Nunca levanta por config ausente/inválida: no pior caso devolve só o
     orquestrador local, que é o comportamento histórico do Ciel.
@@ -442,7 +511,11 @@ def load_roles(
         source="local",
     )
 
-    secondary = _secondary_spec(cfg, sm, env=env)
+    secondary = (
+        secondary_override
+        if secondary_override is not None
+        else _secondary_spec(cfg, sm, env=env)
+    )
     perfil_raw = perfil if perfil is not None else cfg.get("perfil")
     perfil = normalize_perfil(perfil_raw)
 
@@ -502,6 +575,8 @@ __all__ = [
     "PERFIL_LOCAL",
     "PERFIL_NUVEM",
     "normalize_perfil",
+    "read_config",
+    "list_configured_specs",
     "load_roles",
     "secondary_spec",
     "DEFAULT_LOCAL_MODEL",

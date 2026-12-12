@@ -10,11 +10,15 @@ O Ciel separa três camadas:
 
 ## Perfil
 
-- **`local`**: orquestrador no Ollama. É o comportamento histórico, otimizado
-  para modelos locais/menores e para a tool `secondary_model`.
-- **`nuvem`**: orquestrador no provider configurado por `/connect` (API
-  externa). Mais rápido, contexto maior e sem a tool `secondary_model` — o
-  modelo da API é o próprio orquestrador.
+- **`nuvem`** (padrão): orquestrador no provider configurado por `/connect`
+  (API externa). Mais rápido, contexto maior e sem a tool `secondary_model` —
+  o modelo da API é o próprio orquestrador. Não carrega nada na RAM local.
+- **`local`**: orquestrador no Ollama. Só roda quando você pede (`--perfil
+  local` ou `/perfil local`), porque carregar o modelo na RAM é bloqueante e
+  pode demorar. Usa o último `local_model` salvo ou o primeiro modelo local
+  disponível. Se o Ollama/modelo não responder, cai automaticamente para a
+  nuvem configurada (ver
+  [secondary-model.md](secondary-model.md#fallback-automático-quando-o-ollama-não-está-disponível)).
 
 O banner mostra `perfil: nuvem` e o modelo real. O perfil não muda o modo.
 

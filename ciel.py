@@ -10,11 +10,12 @@ Uso:
     python ciel.py --tui        # força TUI (erro se Textual não instalado)
     python ciel.py --cli        # força CLI
     python ciel.py --agent dev_helper
-    python ciel.py --model gemma4:cloud
+    python ciel.py --perfil local --model gemma3:1b
     python ciel.py --perfil nuvem
     python ciel.py --modo build
     python ciel.py --safe
     python ciel.py --list-agents
+    python ciel.py --connect                # configura provider de nuvem (sem Ollama)
     python ciel.py --reset-password         # nova senha do web (pede confirmação)
     python ciel.py --reset-password --sim   # idem, sem confirmação (automação)
 
@@ -84,9 +85,9 @@ def _launch_tui(extra_argv: list[str]) -> None:
     # Parseia os args que a TUI aceita
     p = argparse.ArgumentParser(prog="ciel --tui", add_help=True)
     p.add_argument("--agent",  default="general",      metavar="NOME")
-    p.add_argument("--model",  default="gemma4:cloud", metavar="MODELO")
-    p.add_argument("--perfil", choices=["local", "nuvem", "cloud", "build"], default="local",
-                   help="perfil de modelo da sessão: local | nuvem")
+    p.add_argument("--model",  default="",             metavar="MODELO")
+    p.add_argument("--perfil", choices=["local", "nuvem", "cloud", "build"], default="nuvem",
+                   help="perfil de modelo da sessão: local | nuvem (default: nuvem)")
     p.add_argument("--modo", choices=["chat", "build"], default="chat",
                    help="modo da sessão: chat | build")
     p.add_argument("--safe",   action="store_true",    default=False)
@@ -149,7 +150,10 @@ def main() -> None:
     elif mode == "cli":
         _launch_cli(rest)
     else:  # auto
-        if _has_textual() and not _wants_build_mode(rest):
+        # `--connect` é onboarding de nuvem: roda na CLI, sem depender da TUI
+        # nem de modelo local.
+        cli_only = "--connect" in rest or "--task" in rest or "--list-agents" in rest
+        if _has_textual() and not _wants_build_mode(rest) and not cli_only:
             _launch_tui(rest)
         else:
             _launch_cli(rest)

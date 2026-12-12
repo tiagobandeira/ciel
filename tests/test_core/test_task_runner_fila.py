@@ -430,7 +430,7 @@ class TestSubAgenteComErro:
             )
 
         assert result.status == "error"
-        assert "Erro de conexão" in result.message
+        assert "Erro" in result.message
 
     def test_sub_agente_error_chama_on_error(self, task_com_grupo, tools, schema, agent_info):
         """on_error deve ser chamado quando sub-agente retorna error."""

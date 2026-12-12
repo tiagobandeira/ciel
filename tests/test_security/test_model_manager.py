@@ -18,6 +18,7 @@ from trust.model_manager import (
     list_configured_providers,
     get_secondary_status,
     activate_provider,
+    save_local_model,
     save_provider_credentials,
     ProviderEntry,
     SecondaryStatus,
@@ -280,7 +281,33 @@ class TestGetSecondaryStatus:
 
 # ── activate_provider ─────────────────────────────────────────────────────────
 
+class TestSaveLocalModel:
+    def test_salva_sem_apagar_provider(self, config_path):
+        config_path.write_text(json.dumps({
+            "provider_id": "nvidia",
+            "model": "nvidia/nemotron",
+        }), encoding="utf-8")
+
+        assert save_local_model("gemma3:1b") is None
+
+        data = json.loads(config_path.read_text())
+        assert data["local_model"] == "gemma3:1b"
+        assert data["provider_id"] == "nvidia"
+
+    def test_vazio_nao_grava(self, config_path):
+        assert save_local_model("  ") is not None
+        assert not config_path.exists()
+
+
 class TestActivateProvider:
+    def test_normaliza_base_com_chat_completions(self, config_path):
+        activate_provider(
+            "nvidia", "modelo",
+            "https://integrate.api.nvidia.com/v1/chat/completions",
+        )
+        data = json.loads(config_path.read_text())
+        assert data["base_url"] == "https://integrate.api.nvidia.com/v1"
+
     def test_cria_config_novo(self, config_path):
         err = activate_provider("groq", "llama-3.3-70b", "https://api.groq.com/openai/v1")
         assert err is None

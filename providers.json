@@ -6,6 +6,11 @@
       "name":        "NVIDIA Build",
       "base_url":    "https://integrate.api.nvidia.com/v1",
       "model":       "deepseek-ai/deepseek-v4-flash-0731",
+      "suggested_models": [
+        "nvidia/nemotron-3-ultra-550b-a55b",
+        "z-ai/glm-5.3",
+        "deepseek-ai/deepseek-v4-flash-0731"
+      ],
       "needs_key":   true,
       "key_url":     "https://build.nvidia.com/",
       "notes":       "Gratuito com cota. Chave começa com nvapi-"
@@ -15,6 +20,10 @@
       "name":        "OpenRouter",
       "base_url":    "https://openrouter.ai/api/v1",
       "model":       "qwen/qwen3-235b-a22b:free",
+      "suggested_models": [
+        "qwen/qwen3-235b-a22b:free",
+        "deepseek/deepseek-chat:free"
+      ],
       "needs_key":   true,
       "key_url":     "https://openrouter.ai/keys",
       "notes":       "Acesso a centenas de modelos, incluindo gratuitos"

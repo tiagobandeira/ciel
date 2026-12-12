@@ -186,6 +186,7 @@ class OllamaClient(BaseClient):
         max_tokens: int | None = None,
         native_tools: bool = False,
         num_ctx: int | None = None,
+        keep_alive: str | None = None,
     ):
         self.base_url = _normalize_ollama_base(base_url)
         self.chat_path = chat_path if chat_path.startswith("/") else f"/{chat_path}"
@@ -194,6 +195,8 @@ class OllamaClient(BaseClient):
         self.native_tools = native_tools
         # janela de contexto pedida ao Ollama; None = default do servidor
         self.num_ctx = num_ctx
+        # quanto tempo o Ollama mantém o modelo carregado depois da chamada
+        self.keep_alive = keep_alive
 
     @property
     def endpoint(self) -> str:
@@ -219,6 +222,10 @@ class OllamaClient(BaseClient):
             "messages": messages,
             "stream": False,
         }
+        if self.keep_alive:
+            # evita recarregar o modelo a cada turno (o load é o que mais
+            # demora no perfil local)
+            payload["keep_alive"] = self.keep_alive
         if tools:
             payload["tools"] = tools
             if tool_choice is not None:
@@ -258,12 +265,24 @@ class OllamaClient(BaseClient):
 
 # ── OpenAI-compatible ─────────────────────────────────────────────────────
 
-def _normalize_openai_base(base_url: str | None) -> str:
-    """Aceita a base com ou sem `/chat/completions` no final."""
+def normalize_openai_base(base_url: str | None) -> str:
+    """
+    Aceita a base com ou sem `/chat/completions` no final.
+
+    Alguns provedores/documentações mostram a URL completa do endpoint
+    (`https://host/v1/chat/completions`); se ela for salva assim, qualquer
+    código que concatene `/chat/completions` gera uma URL duplicada
+    (`.../chat/completions/chat/completions`) e o provedor responde 403/404.
+    Guardamos sempre a raiz versionada.
+    """
     base = (base_url or "").strip().rstrip("/")
     if base.endswith("/chat/completions"):
         base = base[: -len("/chat/completions")].rstrip("/")
     return base
+
+
+# compatibilidade com o nome antigo (privado) usado no módulo
+_normalize_openai_base = normalize_openai_base
 
 
 class OpenAICompatClient(BaseClient):
@@ -426,6 +445,7 @@ __all__ = [
     "OllamaClient",
     "OpenAICompatClient",
     "make_client",
+    "normalize_openai_base",
     "DEFAULT_OLLAMA_BASE",
     "DEFAULT_OLLAMA_TIMEOUT",
     "DEFAULT_OPENAI_TIMEOUT",

@@ -16,6 +16,7 @@ import queue
 from pathlib import Path
 from datetime import datetime
 import requests
+from llm.client import normalize_openai_base
 from rich.console import Console, Group
 from rich.live import Live
 from rich.spinner import Spinner
@@ -906,7 +907,9 @@ def run(
             prompt = f"[aviso: skill '{skill}' não encontrada em skills/]\n\n{prompt}"
 
     # ── chamada à API ─────────────────────────────────────────────────────────
-    base_url = cfg.get("base_url", _DEFAULT_CONFIG["base_url"]).rstrip("/")
+    base_url = normalize_openai_base(
+        cfg.get("base_url", _DEFAULT_CONFIG["base_url"])
+    )
     model    = cfg.get("model",    _DEFAULT_CONFIG["model"]) or _DEFAULT_CONFIG["model"]
     timeout  = cfg.get("timeout",  _DEFAULT_CONFIG["timeout"])
 

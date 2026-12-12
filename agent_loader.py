@@ -285,6 +285,43 @@ CORE_TOOLS = {
     "entrevista_interativa",
 }
 
+# Subconjunto para o perfil local "enxuto": o schema de 50+ tools custa
+# ~14k tokens e faz modelos pequenos em CPU demorarem minutos no primeiro
+# prompt. Estas cobrem o uso do dia a dia; `local_enxuto: false` libera todas.
+LOCAL_ESSENTIAL_TOOLS = {
+    "read_file", "write_file", "write_files", "edit_file", "apply_patch",
+    "list_directory", "create_directory", "search_files",
+    "run_script", "calculator", "get_local_datetime",
+    "http_request", "web_search_extended",
+    "read_pdf", "read_url", "docx_ler",
+    "list_skills", "secondary_model",
+}
+
+
+def local_enxuto_enabled() -> bool:
+    """Config `local_enxuto` (default true) sem quebrar se o config sumir."""
+    try:
+        from llm.roles import read_config
+        return read_config().get("local_enxuto", True) is not False
+    except Exception:
+        return True
+
+
+def filter_local_tools(tools: dict, agent_info: dict | None = None) -> dict:
+    """
+    Aplica o modo enxuto do perfil local.
+
+    Mantém o subconjunto essencial + o que o agente listar explicitamente.
+    Agentes com `allowed_tools=None` (todas) continuam limitados ao essencial
+    no local; use `local_enxuto: false` para o comportamento completo.
+    """
+    if not local_enxuto_enabled():
+        return tools
+
+    allowed = set((agent_info or {}).get("allowed_tools") or [])
+    keep = LOCAL_ESSENTIAL_TOOLS | allowed
+    return {name: meta for name, meta in tools.items() if name in keep}
+
 
 def filter_tools(tools: dict, allowed: list | None) -> dict:
     """

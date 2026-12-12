@@ -5,7 +5,10 @@ Medição real (2026-11, perfil local com `gemma4:cloud`): um "oi" custa
 ~13.082 tokens de entrada (system prompt + schema de 50+ tools) e uma task de
 2 steps ~27k. O prompt fixo come o orçamento antes da conversa começar — por
 isso o default local é 100k tokens (64k é o piso confortável para um modelo
-local; o `gemma4:cloud` mantém 64k via `por_modelo`) e o da nuvem é 128k.
+local; o `gemma4:cloud` mantém 64k via `por_modelo`) e o da nuvem é 128k. Esse
+valor é o **teto**: na chamada ao Ollama o `num_ctx` efetivo acompanha o tamanho
+do prompt (com margem para a resposta), para não alocar um KV cache de 100k num
+prompt de 13k — o que fazia modelos pequenos estourarem o timeout no load.
 
 O teto é a janela útil do modelo, não um número inventado: os valores ficam em
 `ciel_config.json` (bloco `contexto`), com override por modelo. `chars_por_token`

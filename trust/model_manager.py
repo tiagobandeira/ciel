@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from trust.secrets import SecretsManager, secrets
+from llm.client import normalize_openai_base
 
 _CONFIG_PATH = Path("ciel_config.json")
 
@@ -157,7 +158,7 @@ def activate_provider(provider_id: str, model: str, base_url: str) -> str | None
                 pass
 
         cfg["provider_id"] = provider_id
-        cfg["base_url"]    = base_url
+        cfg["base_url"]    = normalize_openai_base(base_url)
         cfg["model"]       = model
         cfg.pop("api_key", None)   # chave fica só em secrets.json
 
@@ -170,6 +171,36 @@ def activate_provider(provider_id: str, model: str, base_url: str) -> str | None
         return str(e)
 
 
+def save_local_model(model: str) -> str | None:
+    """
+    Persiste o último modelo local usado em `ciel_config.json` (`local_model`).
+
+    É o que permite o perfil local abrir já no modelo que o usuário escolheu
+    da última vez, em vez de cair no default antigo (`gemma4:cloud`).
+    Retorna None em sucesso ou uma mensagem de erro.
+    """
+    model = (model or "").strip()
+    if not model:
+        return "modelo local vazio"
+
+    try:
+        cfg: dict = {}
+        if _CONFIG_PATH.exists():
+            try:
+                cfg = json.loads(_CONFIG_PATH.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+
+        cfg["local_model"] = model
+        _CONFIG_PATH.write_text(
+            json.dumps(cfg, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        return None
+    except Exception as exc:
+        return str(exc)
+
+
 def save_provider_credentials(
     provider_id: str,
     model: str,
@@ -179,4 +210,9 @@ def save_provider_credentials(
 ) -> None:
     """Salva credenciais em secrets.json via SecretsManager."""
     mgr = sm or secrets
-    mgr.save_provider(provider_id, base_url=base_url, model=model, api_key=api_key)
+    mgr.save_provider(
+        provider_id,
+        base_url=normalize_openai_base(base_url),
+        model=model,
+        api_key=api_key,
+    )

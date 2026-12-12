@@ -92,6 +92,15 @@ class TestOllamaClient:
         client = OllamaClient("http://localhost:11434/api/chat")
         assert client.endpoint == "http://localhost:11434/api/chat"
 
+    def test_keep_alive_no_payload(self, monkeypatch):
+        calls = install_post(monkeypatch, [FakeResponse({
+            "message": {"content": "x"},
+        })])
+        OllamaClient("http://localhost:11434", keep_alive="30m").chat(
+            [], model="m"
+        )
+        assert calls[0]["json"]["keep_alive"] == "30m"
+
     def test_options_quando_pedido(self, monkeypatch):
         calls = install_post(monkeypatch, [FakeResponse({"message": {"content": "x"}})])
         client = OllamaClient("http://localhost:11434")

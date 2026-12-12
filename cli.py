@@ -5,7 +5,7 @@ Mantém histórico da conversa, mostra steps em tempo real e tools carregadas.
 Uso:
   python cli.py
   python cli.py --agent csv_manager
-  python cli.py --agent general --model gemma4:cloud
+  python cli.py --agent general --perfil local --model gemma3:1b
   python cli.py --agent dev_helper --safe
   python cli.py --list-agents
 """
@@ -18,6 +18,7 @@ import base64
 import re
 import inspect
 import argparse
+import threading
 from pathlib import Path
 from datetime import datetime
 
@@ -32,7 +33,9 @@ from rich.live import Live
 from rich.prompt import Prompt
 from rich.spinner import Spinner
 
-from llm.roles import PERFIL_NUVEM, normalize_perfil
+from llm import runtime as llm_runtime
+from llm.client import normalize_openai_base
+from llm.roles import PERFIL_LOCAL, PERFIL_NUVEM, normalize_perfil
 from processes import detect_process, get_process, list_processes
 from rich.theme import Theme
 from rich.markdown import Markdown
@@ -41,7 +44,7 @@ from prompt_toolkit.completion import WordCompleter
 from prompt_toolkit.styles import Style as PtStyle
 
 from tools_registry import load_tools, tools_schema, get_missing_optional_tools, get_broken_tools, get_shadowed_tools
-from agent_loader import load_agent, filter_tools, filter_mcp_tools, list_agents
+from agent_loader import load_agent, filter_tools, filter_mcp_tools, filter_local_tools, list_agents
 from history_store import HistoryStore, DB_PATH
 from history_ui import SessionPicker, build_context_injection
 from mcp.manager import MCPManager
@@ -62,7 +65,7 @@ from task_defs import (
 
 # ── config ────────────────────────────────────────────────────────────────────
 OLLAMA_URL       = "http://localhost:11434/api/chat"
-DEFAULT_MODEL    = "gemma4:cloud" #ou local "gemma4:e2b-it-qat"
+DEFAULT_MODEL    = ""   # resolvido do config/seleção local; nuvem é o padrão
 DEFAULT_AGENT    = "general"
 MAX_STEPS        = 6
 MAX_STEPS_TASK   = 12
@@ -117,26 +120,162 @@ _SESSION = {
     "label": DEFAULT_MODEL,
     "client": None,
     "roles": None,
+    # modelo local efetivo (pode vir do config quando --model não é passado)
+    "local_model": DEFAULT_MODEL,
+    # perfil "auto": reavalia o Ollama a cada turno
+    "auto_refresh": True,
+    # última resolução do llm/runtime.py (usada para reavaliar sem reiniciar)
+    "resolution": None,
+    "local_miss": 0,
+    "warned_local_down": False,
+    # True quando o usuário está tentando o perfil local — mesmo que ele
+    # esteja temporariamente em fallback. Decide o que `/model` lista.
+    "local_intent": True,
 }
 
 
 def _resolve_session_roles(
     local_model: str,
     perfil: str | None = None,
+    *,
+    allow_autostart: bool = True,
+    force_probe: bool = True,
 ):
-    """Resolve papéis + cliente do orquestrador para o perfil pedido."""
-    from llm.roles import load_roles
+    """
+    Resolve o perfil efetivo (local, nuvem ou fallback automático).
 
-    roles = load_roles(local_model, perfil=perfil)
-    if roles.perfil == PERFIL_NUVEM:
-        spec = roles.orchestrator
-        if spec is None or spec.is_local:
-            raise RuntimeError(
-                "perfil nuvem exige um provider secundário configurado "
-                "(use /connect ou inicie com --perfil local)"
+    Nunca levanta: devolve `llm.runtime.ProfileResolution`. Quem chama decide
+    se mostra o painel de configuração (`needs_setup`) ou segue.
+    """
+    return llm_runtime.resolve_profile(
+        local_model,
+        perfil,
+        allow_autostart=allow_autostart,
+        force_probe=force_probe,
+    )
+
+
+def _apply_profile_resolution(
+    res, *, auto_refresh: bool, local_intent: bool | None = None
+) -> None:
+    """Atualiza `_SESSION` a partir de uma resolução do runtime."""
+    if local_intent is None:
+        local_intent = res.perfil == PERFIL_LOCAL
+    _SESSION.update({
+        "perfil": res.perfil,
+        "label": res.label,
+        "client": res.client,
+        "roles": res.roles,
+        "resolution": res,
+        "auto_refresh": auto_refresh,
+        "local_model": res.local_model or _SESSION.get("local_model") or "",
+        "local_miss": 0,
+        "local_intent": local_intent,
+        "config_signature": _config_signature(),
+    })
+
+
+def _config_signature():
+    """Assinatura dos campos que mudam o provider/modelo ativo."""
+    try:
+        from llm.roles import read_config
+        cfg = read_config()
+        return (
+            cfg.get("provider_id"),
+            cfg.get("base_url"),
+            cfg.get("model"),
+            cfg.get("local_model"),
+        )
+    except Exception:
+        return None
+
+
+def _persist_local_model(model: str) -> None:
+    """Guarda o último modelo local usado para o próximo `/perfil local`."""
+    model = (model or "").strip()
+    if not model:
+        return
+    try:
+        from trust.model_manager import load_active_config, save_local_model
+        atual = str(load_active_config().get("local_model") or "").strip()
+        if atual != model:
+            save_local_model(model)
+            _SESSION["config_signature"] = _config_signature()
+    except Exception:
+        pass
+
+
+def _start_local_warmup(model: str) -> None:
+    """
+    Carrega o modelo local em segundo plano ao entrar no perfil local.
+
+    O primeiro chat do Ollama inclui o load na RAM; aquecer antes tira esse
+    custo do primeiro turno. Roda em thread daemon, então não bloqueia o CLI.
+    """
+    model = (model or "").strip()
+    if not model:
+        return
+    try:
+        from llm.roles import read_config
+        cfg = read_config()
+        if cfg.get("local_warmup", True) is False:
+            return
+        try:
+            timeout = float(cfg.get("local_timeout") or 600)
+        except (TypeError, ValueError):
+            timeout = 600.0
+        keep_alive = str(cfg.get("local_keep_alive") or "30m")
+        base = llm_runtime.ollama_base_from_config(cfg)
+        warm_ctx = 12288 if cfg.get("local_enxuto", True) is not False else 24576
+    except Exception:
+        return
+
+    def _run() -> None:
+        try:
+            llm_runtime.warm_up_local_model(
+                base, model, timeout=timeout, keep_alive=keep_alive,
+                num_ctx=warm_ctx,
             )
-        return roles, spec.client(), spec.label
-    return roles, None, local_model
+        except Exception:
+            pass
+
+    threading.Thread(
+        target=_run, name="ciel-local-warmup", daemon=True
+    ).start()
+    console.print(
+        "  [muted]aquecendo o modelo local em segundo plano…[/muted]\n"
+    )
+
+
+def _resolution_warning_lines(res) -> list[str]:
+    """Formata os avisos do runtime para o bloco pós-header."""
+    if not res.notices:
+        return []
+    icon = "[ok]✓[/ok]" if res.mode == "local" else "[warn]~[/warn]"
+    return [
+        f"{icon}  [muted]{escape(line)}[/muted]"
+        for line in res.notices
+    ]
+
+
+def _print_setup_resolution(res) -> None:
+    """Painel de instruções quando não há modelo local nem provider de nuvem."""
+    console.print()
+    console.print(Panel(
+        "\n".join(f"  {escape(line)}" for line in res.notices),
+        title=f"[{CLR_ERR}]{escape(res.setup_title)}[/{CLR_ERR}]",
+        border_style=CLR_ERR,
+        padding=(0, 1),
+        expand=False,
+    ))
+    console.print()
+
+
+def _print_resolution_notices(res) -> None:
+    for line in _resolution_warning_lines(res):
+        console.print(f"  {line}")
+    if res.notices:
+        console.print()
 
 
 def _prompt_user(prompt: str, completer=None, style=None) -> str:
@@ -690,8 +829,13 @@ def _make_run_callbacks(session_flags: dict, interactive: bool = True) -> dict:
     _live_holder: dict = {}
 
     def on_model_start(step: int) -> None:
+        _texto = (
+            " [muted]modelo local: carregando/gerando…[/muted]"
+            if _SESSION.get("perfil") == PERFIL_LOCAL
+            else " [muted]pensando…[/muted]"
+        )
         live = Live(
-            Spinner("dots", text=" [muted]pensando…[/muted]"),
+            Spinner("dots", text=_texto),
             console=console,
             refresh_per_second=10,
             transient=True,
@@ -870,26 +1014,111 @@ def _make_run_callbacks(session_flags: dict, interactive: bool = True) -> dict:
     }
 
 
+def _is_cloud_model_error(message: str) -> bool:
+    """True quando a falha veio do provider de nuvem, não do Ollama local."""
+    low = (message or "").lower()
+    if "cliente de modelo" in low or "chat/completions" in low:
+        return True
+    if _SESSION.get("client") is not None and "ollama" not in low:
+        return True
+    return False
+
+
+def _provider_label() -> str:
+    """Nome legível do provider ativo (para a mensagem de erro)."""
+    res = _SESSION.get("resolution")
+    spec = getattr(res, "spec", None)
+    provider = (getattr(spec, "provider", "") or "").strip()
+    return provider or "provider"
+
+
+def _model_error_hint(message: str) -> str:
+    """Traduz a falha do modelo sem assumir que o Ollama inteiro caiu."""
+    low = (message or "").lower()
+    cloud = _is_cloud_model_error(message)
+    provider = _provider_label()
+
+    if cloud:
+        if "401" in low or "403" in low or "forbidden" in low or "unauthorized" in low:
+            return (
+                f"O provider de nuvem '{provider}' recusou a chave "
+                f"(HTTP 401/403). Atualize a API key com /connect ou escolha "
+                f"outro provider com /model."
+            )
+        if "402" in low or "payment required" in low or "credits" in low:
+            return (
+                f"O provider de nuvem '{provider}' está sem crédito/plano "
+                f"(HTTP 402). Use /connect para outro provider ou /model para "
+                f"escolher um já conectado."
+            )
+        if "429" in low or "rate limit" in low:
+            return (
+                f"O provider de nuvem '{provider}' atingiu o limite de uso "
+                f"(HTTP 429). Aguarde ou troque com /model."
+            )
+        if "404" in low or "not found" in low:
+            return (
+                f"O provider de nuvem '{provider}' não encontrou o modelo. "
+                f"Escolha outro com /model ou reconfigure com /connect."
+            )
+        if "timeout" in low or "timed out" in low:
+            return (
+                f"O provider de nuvem '{provider}' demorou demais. "
+                f"Tente novamente ou troque com /model."
+            )
+        return (
+            f"O provider de nuvem '{provider}' falhou. "
+            f"Use /model para trocar ou /connect para atualizar a credencial."
+        )
+
+    if "402" in low or "payment required" in low or "credits" in low:
+        return (
+            "O modelo local recusou por falta de crédito/plano (HTTP 402). "
+            "Use /model --local para escolher outro modelo local ou /perfil nuvem."
+        )
+    if "401" in low or "403" in low or "unauthorized" in low or "forbidden" in low:
+        return (
+            "O modelo local recusou a autenticação/permissão do Ollama. "
+            "Verifique o login no ollama.com ou use outro modelo com /model --local."
+        )
+    if "404" in low or "not found" in low or "não encontrado" in low:
+        return (
+            "O modelo não existe mais no Ollama. "
+            "Escolha outro com /model --local ou baixe com 'ollama pull <modelo>'."
+        )
+    if "timeout" in low or "timed out" in low:
+        return (
+            "O modelo demorou demais para responder. No primeiro load isso é "
+            "comum; aumente 'local_timeout' no ciel_config.json (padrão 600s) "
+            "ou escolha um modelo menor com /model --local."
+        )
+    if "connection" in low or "refused" in low or "conexão" in low:
+        return "O Ollama não está respondendo. Inicie o serviço e tente novamente."
+    return "O modelo não conseguiu responder. Use /model ou /perfil nuvem."
+
+
 def _resolve_result_message(result: AgentResult) -> str:
-    """Traduz status="error" (falha de conexao) pra mensagem amigavel de sempre."""
+    """Mostra a causa real da falha em vez de culpar sempre o Ollama."""
     if result.status == "error":
-        return "Ollama não está respondendo. Reinicie o serviço e tente novamente."
+        mensagem = (result.message or "").strip()
+        dica = _model_error_hint(mensagem)
+        if mensagem:
+            return f"{mensagem}\n\n{dica}"
+        return dica
     return result.message
 
 
 def _print_agent_result_feedback(result: AgentResult) -> None:
     """
     Feedback visual que, no run_agent antigo, saia de dentro do próprio loop
-    ao terminar (erro de conexão ou "done") — vale pra QUALQUER chamada de
+    ao terminar (erro ou "done") — vale pra QUALQUER chamada de
     run_agent, incluindo as aninhadas de _handle_auto_tool (criar tool e
     reexecutar a tarefa), não só a do turno "principal".
     """
     if result.status == "error":
-        console.print(
-            f"\n  [{CLR_ERR}]✗ Ollama não está respondendo[/{CLR_ERR}]\n"
-            f"  [muted]O serviço pode ter sido encerrado durante a execução.\n"
-            f"  Reinicie o Ollama e tente novamente.[/muted]\n"
-        )
+        # o detalhe + dica aparecem no bloco da resposta (via
+        # _resolve_result_message); aqui só sinaliza que o turno falhou.
+        console.print(f"\n  [{CLR_ERR}]✗ falha no modelo[/{CLR_ERR}]\n")
     elif result.status == "done":
         print_rule()
         print_agent_footer(result.steps)
@@ -947,6 +1176,8 @@ def _reload_tools(agent_info: dict, safe: bool) -> tuple[dict, list]:
     all_tools = load_tools()
     tools     = filter_tools(all_tools, agent_info["allowed_tools"])
     tools     = filter_unsafe(tools, safe)
+    if normalize_perfil(_SESSION.get("perfil")) == PERFIL_LOCAL:
+        tools = filter_local_tools(tools, agent_info)
     if normalize_perfil(_SESSION.get("perfil")) == PERFIL_NUVEM:
         # no perfil nuvem o próprio orquestrador é o modelo da API; chamar o
         # secondary_model seria chamar a si mesmo.
@@ -1268,6 +1499,17 @@ def run_task_headless(task_path: Path, args) -> int:
     log = logging.getLogger("ciel.task")
     init_workspace()
 
+    # ── perfil + fallback (mesma decisão da CLI interativa) ────────────────
+    _res = llm_runtime.resolve_profile(args.model, None, allow_autostart=True)
+    if _res.needs_setup:
+        log.error("nenhum modelo disponível: %s", " | ".join(_res.notices))
+        return 1
+    _apply_profile_resolution(_res, auto_refresh=False)
+    for _notice in _res.notices:
+        log.info("%s", _notice)
+    run_model = "" if _res.client is not None else _res.local_model
+    log.info("perfil: %s · modelo: %s", _res.perfil, _res.label)
+
     # ── carrega task ───────────────────────────────────────────────────────
     task = load_task(task_path)
     if not task:
@@ -1287,7 +1529,7 @@ def run_task_headless(task_path: Path, args) -> int:
 
     # ── carrega agente e tools ─────────────────────────────────────────────
     try:
-        agent_info = load_agent(args.agent)
+        agent_info = load_agent(args.agent, profile=_res.perfil)
     except FileNotFoundError as e:
         log.error("%s", e)
         return 1
@@ -1296,6 +1538,8 @@ def run_task_headless(task_path: Path, args) -> int:
     tools     = filter_tools(all_tools, agent_info["allowed_tools"])
 
     tools = filter_unsafe(tools, args.safe)
+    if normalize_perfil(_SESSION.get("perfil")) == PERFIL_LOCAL:
+        tools = filter_local_tools(tools, agent_info)
     if normalize_perfil(_SESSION.get("perfil")) == PERFIL_NUVEM:
         tools.pop("secondary_model", None)
 
@@ -1329,17 +1573,21 @@ def run_task_headless(task_path: Path, args) -> int:
             _callbacks = _make_run_callbacks({"trust_tool_creation": args.auto}, interactive=False)
             _on_queue = _callbacks.pop("_on_queue_action", None)
             result = run_task(
-                task, tools, schema, args.model, agent_info,
+                task, tools, schema, run_model, agent_info,
                 max_steps=_task_steps,
                 mcp_manager=mcp_manager,
+                model_client=_res.client,
+                profile=_res.perfil,
                 on_queue_action=_on_queue,
                 **_callbacks,
             )
         else:
             result = run_agent(
-                task_prompt, tools, schema, args.model, agent_info,
+                task_prompt, tools, schema, run_model, agent_info,
                 max_steps=_task_steps,
                 mcp_manager=mcp_manager,
+                model_client=_res.client,
+                profile=_res.perfil,
                 **_run_agent_callbacks({"trust_tool_creation": args.auto}, interactive=False),
             )
     except Exception as e:
@@ -1357,9 +1605,297 @@ def run_task_headless(task_path: Path, args) -> int:
     return 0
 
 
+def _local_model_panel(current_model: str, status) -> str | None:
+    """
+    Lista os modelos que rodam no Ollama desta máquina e devolve o escolhido.
+
+    Modelos `:cloud` (remotos) ficam de fora: eles dependem da conta no
+    ollama.com e são justamente os que costumam devolver 402. Para usar um
+    provedor externo, o caminho é `/perfil nuvem` + `/model`.
+    """
+    local_models = list(status.local_models)
+
+    body: list[str] = []
+    if not status.running:
+        body += [
+            "  [err]Ollama offline[/err]  "
+            f"[muted]{escape(status.base_url)}[/muted]",
+            "",
+            "  [muted]inicie o serviço e tente de novo: ollama serve[/muted]",
+        ]
+    elif not local_models:
+        body += [
+            "  [warn]nenhum modelo local instalado[/warn]",
+            "",
+            "  [muted]baixe um com:[/muted]  [tool]ollama pull gemma3:1b[/tool]",
+            "  [muted]ou configure a nuvem:[/muted]  [tool]/perfil nuvem[/tool]",
+        ]
+    else:
+        for i, name in enumerate(local_models):
+            marker = "  [ok]← atual[/ok]" if name == current_model else ""
+            body.append(
+                f"  [{CLR_OK}]{i + 1:2}[/{CLR_OK}]  [tool]{escape(name)}[/tool]{marker}"
+            )
+        if current_model and current_model not in local_models:
+            _tag = "remoto" if status.is_remote(current_model) else "não instalado"
+            body += [
+                "",
+                f"  [muted]atual:[/muted] [tool]{escape(current_model)}[/tool]  "
+                f"[warn]({_tag})[/warn]",
+            ]
+
+    try:
+        from trust.model_manager import get_secondary_status
+        _secondary = get_secondary_status()
+        _current_res = _SESSION.get("resolution")
+        if _current_res is not None and _current_res.mode == "fallback":
+            body += [
+                "",
+                f"  [muted]provider do fallback:[/muted] {_secondary.label}",
+                "  [muted]trocar de provider: /perfil nuvem, depois /model[/muted]",
+            ]
+        else:
+            body += [
+                "",
+                f"  [muted]secundário (tool secondary_model):[/muted] {_secondary.label}",
+                "  [muted]/connect configura esse provider de nuvem[/muted]",
+            ]
+    except Exception:
+        pass
+
+    console.print()
+    console.print(Panel(
+        "\n".join(body),
+        title="[tool]modelos locais do Ollama[/tool]",
+        border_style=CLR_BORDER,
+        padding=(0, 1),
+        expand=False,
+    ))
+    console.print()
+
+    if not local_models:
+        return None
+
+    _sel = Prompt.ask(
+        "  Número do modelo local (Enter = manter atual)", default=""
+    ).strip()
+    if not _sel:
+        console.print("  [muted]sem alterações.[/muted]\n")
+        return None
+
+    try:
+        _idx = int(_sel) - 1
+        assert 0 <= _idx < len(local_models)
+    except Exception:
+        console.print(f"  [{CLR_ERR}]opção inválida.[/{CLR_ERR}]\n")
+        return None
+
+    _chosen = local_models[_idx]
+    if _chosen == current_model:
+        console.print("  [muted]já é o modelo atual.[/muted]\n")
+        return None
+    return _chosen
+
+
+def _connect_provider_flow() -> bool:
+    """
+    Fluxo interativo de `/connect` (também usado por `--connect` e pelo
+    onboarding quando nenhum modelo está disponível).
+
+    Só salva a credencial em ~/.ciel/secrets.json — ativar continua sendo
+    papel do `/model` (ou do fallback automático, que já lê os conectados).
+    """
+    import getpass as _getpass
+    from trust.secrets import secrets as _sm
+    from trust.model_manager import activate_provider
+
+    _res_atual = _SESSION.get("resolution")
+    _em_fallback = _res_atual is not None and _res_atual.mode == "fallback"
+    _orquestrador_cloud = _SESSION.get("perfil") == PERFIL_NUVEM
+    console.print()
+    if _em_fallback:
+        console.print(
+            "  [muted]fallback ativo: o provider conectado está sendo usado "
+            "como orquestrador até o Ollama local voltar.[/muted]"
+        )
+    elif _orquestrador_cloud:
+        console.print(
+            "  [muted]perfil nuvem: o provider conectado vira o orquestrador "
+            "da sessão.[/muted]"
+        )
+    else:
+        console.print(
+            "  [muted]perfil local: o provider atende a tool secondary_model. "
+            "Para usá-lo como orquestrador, /perfil nuvem.[/muted]"
+        )
+
+    _prov_path = Path(__file__).parent / "providers.json"
+    try:
+        _prov_list = json.loads(_prov_path.read_text(encoding="utf-8"))["providers"]
+        # `/connect` é para modelos de fora; o Ollama local é escolhido em /model.
+        _prov_list = [p for p in _prov_list if p.get("id") != "ollama"]
+    except Exception:
+        console.print(f"  [{CLR_ERR}]providers.json não encontrado.[/{CLR_ERR}]\n")
+        return False
+
+    console.print()
+    console.print(Panel(
+        "\n".join(
+            f"  [{CLR_OK}]{i+1:2}[/{CLR_OK}]  [white]{p['name']}[/white]"
+            + (f"  [muted]({p['notes']})[/muted]" if p.get("notes") else "")
+            for i, p in enumerate(_prov_list)
+        ),
+        title="[tool]conectar provedor[/tool]",
+        border_style=CLR_BORDER,
+        padding=(0, 1),
+    ))
+    console.print()
+
+    _idx_str = Prompt.ask("  Número do provedor (Enter = cancelar)").strip()
+    if not _idx_str:
+        console.print("  [muted]cancelado.[/muted]\n")
+        return False
+    try:
+        _idx = int(_idx_str) - 1
+        assert 0 <= _idx < len(_prov_list)
+    except Exception:
+        console.print(f"  [{CLR_ERR}]opção inválida.[/{CLR_ERR}]\n")
+        return False
+
+    _prov = _prov_list[_idx]
+    _pid = _prov["id"]
+
+    # base_url — usa default ou pede se for custom/vazio
+    _default_url = _prov.get("base_url", "")
+    if _default_url and _pid != "custom":
+        _base_url = _default_url
+        console.print(f"  [muted]url:[/muted] {escape(_base_url)}")
+    else:
+        _base_url = Prompt.ask("  URL base da API").strip()
+
+    # aceita a URL completa do endpoint e guarda só a raiz versionada
+    _raw_base = _base_url
+    _base_url = normalize_openai_base(_base_url)
+    if _base_url and _base_url != _raw_base:
+        console.print(
+            f"  [muted]base ajustada para:[/muted] {escape(_base_url)}"
+        )
+
+    # model — sempre pede, mostra default como sugestão
+    _default_model = _prov.get("model", "")
+    _suggested = [m for m in (_prov.get("suggested_models") or []) if m]
+    if _suggested:
+        console.print(
+            "  [muted]sugestões gratuitas:[/muted] "
+            + "  ·  ".join(escape(m) for m in _suggested)
+        )
+    _model_prompt = "  Modelo" + (
+        f" [muted](Enter = {_default_model})[/muted]" if _default_model else ""
+    )
+    console.print()
+    console.print(_model_prompt)
+    _model_name = Prompt.ask("  ❯").strip() or _default_model
+
+    # api key — mascarada, sempre pede se o provedor precisar
+    _api_key = ""
+    if _prov.get("needs_key", True):
+        if _prov.get("key_url"):
+            console.print(
+                f"  [muted]obtenha sua chave em: {escape(str(_prov['key_url']))}[/muted]"
+            )
+        console.print()
+        _api_key = _getpass.getpass("  API key (oculta): ").strip()
+
+    if not _base_url or not _model_name:
+        console.print(f"  [{CLR_ERR}]URL e modelo são obrigatórios.[/{CLR_ERR}]\n")
+        return False
+
+    try:
+        _sm.save_provider(_pid, base_url=_base_url, model=_model_name, api_key=_api_key)
+    except Exception as exc:
+        console.print(f"  [{CLR_ERR}]erro ao salvar credencial: {escape(str(exc))}[/{CLR_ERR}]\n")
+        return False
+
+    console.print(
+        f"  [{CLR_OK}]✓[/{CLR_OK}] [white]{escape(_prov['name'])}[/white] "
+        f"configurado — modelo: [tool]{escape(_model_name)}[/tool]"
+    )
+    console.print(
+        "  [muted]credenciais salvas em ~/.ciel/secrets.json "
+        "(chave não exibida)[/muted]"
+    )
+
+    _act_err = activate_provider(_pid, _model_name, _base_url)
+    if _act_err:
+        console.print(
+            f"  [{CLR_WARN}]~[/{CLR_WARN}] [muted]credencial salva, mas não foi "
+            f"possível ativar em ciel_config.json: {escape(str(_act_err))}[/muted]"
+        )
+    else:
+        console.print(
+            "  [muted]provider ativo em ciel_config.json[/muted]"
+        )
+
+    if _em_fallback:
+        console.print(
+            "  [muted]provider ativo no fallback. /model escolhe o modelo "
+            "local · /perfil nuvem fixa a nuvem[/muted]"
+        )
+    elif _orquestrador_cloud:
+        console.print(
+            "  [muted]use /model para trocar entre os providers conectados; "
+            "/perfil local volta ao Ollama[/muted]"
+        )
+    else:
+        console.print(
+            "  [muted]o provider atende a tool secondary_model. "
+            "/model escolhe o modelo local · /perfil nuvem usa o provider "
+            "como orquestrador[/muted]"
+        )
+    console.print()
+    return True
+
+
+def _offer_cloud_setup(local_model: str, perfil_arg: str | None):
+    """
+    Oferece rodar o `/connect` na hora em que o startup não achou modelo.
+
+    Retorna uma nova `ProfileResolution` se o usuário conectou algo e a
+    resolução passou a funcionar; `None` caso contrário.
+    """
+    if not sys.stdin.isatty():
+        return None
+
+    console.print(
+        "  [tool]Configurar um provedor de nuvem agora?[/tool]  "
+        "[muted](grátis · NVIDIA Build, OpenRouter…)[/muted]"
+    )
+    try:
+        _answer = Prompt.ask(
+            "  conectar", choices=["s", "n"], default="s"
+        ).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return None
+    if _answer != "s":
+        return None
+
+    try:
+        _connected = _connect_provider_flow()
+    except (EOFError, KeyboardInterrupt):
+        return None
+    if not _connected:
+        return None
+
+    return _resolve_session_roles(
+        local_model, perfil_arg,
+        allow_autostart=False,
+        force_probe=True,
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description="Agent CLI")
-    parser.add_argument("--model",       default=DEFAULT_MODEL,  help="modelo Ollama (perfil local)")
+    parser.add_argument("--model",       default="",  help="modelo Ollama do perfil local (default: último usado/configurado)")
     parser.add_argument("--perfil",      choices=["local", "nuvem", "cloud", "build"], default=None,
                         help="perfil de modelo da sessão: local | nuvem (default: ciel_config.json)")
     parser.add_argument("--modo",        choices=["chat", "build"], default=None,
@@ -1368,9 +1904,18 @@ def main():
     parser.add_argument("--safe",        action="store_true",    help="desabilita tools de execução arbitrária")
     parser.add_argument("--auto",         action="store_true",    help="não pede confirmação antes de create_tool/create_temp_tool rodarem (mesmo que escolher auto no prompt)")
     parser.add_argument("--list-agents", action="store_true",    help="lista agentes disponíveis e sai")
+    parser.add_argument("--connect",     action="store_true",    help="configura um provider de nuvem e sai (não precisa de modelo local)")
     parser.add_argument("--task",        metavar="TASK",         help="executa task headless e sai (nome ou caminho .md)")
     parser.add_argument("--no-queue",    action="store_true",    default=False, help="desativa o task_runner (run_agent direto, comportamento antigo)")
     args = parser.parse_args()
+
+    # `--connect` é onboarding de nuvem: não exige Ollama nem agente.
+    if args.connect:
+        try:
+            _ok = _connect_provider_flow()
+        except (EOFError, KeyboardInterrupt):
+            _ok = False
+        sys.exit(0 if _ok else 1)
 
     # ── contadores de sessão ───────────────────────────────────────────────
     session_tokens_in  = 0
@@ -1387,40 +1932,56 @@ def main():
     init_workspace()
 
     # ── verificação de ambiente ───────────────────────────────────────────
-    # Roda antes de tudo. Checks bloqueantes (Ollama) encerram com sys.exit.
-    # Avisos informativos (modelo secundário) são guardados e exibidos após o header.
-    # Pulado em --list-agents (não precisa do Ollama) e --task headless (tem seu próprio tratamento).
+    # O runtime decide o perfil antes de qualquer bloqueio: se o Ollama não
+    # puder atender, o provider de nuvem configurado assume (fallback). Sem
+    # Ollama E sem provider, o startup oferece o `/connect` na hora.
+    # Avisos informativos são guardados e exibidos após o header.
+    # Pulado em --list-agents (não precisa do Ollama); --task tem a própria
+    # resolução de perfil dentro de run_task_headless().
     _env_warnings: list[str] = []
     if not args.list_agents and not args.task:
         _modo = args.modo or "chat"
         _perfil_arg = args.perfil
+        _explicit_model = (args.model or "").strip()
         if _modo == "build" and _perfil_arg is None:
             _perfil_arg = "nuvem"
-        try:
-            _roles, _client, _label = _resolve_session_roles(
-                args.model, _perfil_arg
-            )
-        except RuntimeError as exc:
-            console.print(f"  [{CLR_ERR}]✗ {escape(str(exc))}[/{CLR_ERR}]\n")
-            sys.exit(1)
 
-        if _modo == "build" and _roles.perfil != PERFIL_NUVEM:
+        _res = _resolve_session_roles(args.model, _perfil_arg)
+
+        if _res.needs_setup:
+            _print_setup_resolution(_res)
+            _res = _offer_cloud_setup(args.model, _perfil_arg)
+            if _res is None or _res.needs_setup:
+                if _res is not None:
+                    _print_setup_resolution(_res)
+                console.print(
+                    "  [muted]dica: [tool]python ciel.py --connect[/tool] "
+                    "configura um provider sem abrir a sessão.[/muted]\n"
+                )
+                sys.exit(1)
+
+        if _modo == "build" and _res.perfil != PERFIL_NUVEM:
             console.print(
                 "  [err]✗[/err] o modo build exige o perfil nuvem.\n"
                 "  [muted]use --perfil nuvem (ou /perfil nuvem) e tente de novo.[/muted]\n"
             )
             sys.exit(1)
 
-        _SESSION.update({
-            "perfil": _roles.perfil,
-            "modo": _modo,
-            "label": _label,
-            "client": _client,
-            "roles": _roles,
-        })
-        _env_warnings = check_environment(
-            model=args.model, profile=_SESSION["perfil"]
-        )
+        _apply_profile_resolution(_res, auto_refresh=_res.mode != "cloud")
+        if _res.local_model and _res.perfil == PERFIL_LOCAL:
+            args.model = _res.local_model
+            _start_local_warmup(_res.local_model)
+        # Só grava o que o usuário pediu explicitamente; o primeiro modelo
+        # achado automaticamente não vira "último usado".
+        if _explicit_model and _res.local_model:
+            _persist_local_model(_res.local_model)
+        _SESSION["modo"] = _modo
+        _env_warnings.extend(_resolution_warning_lines(_res))
+        _env_warnings.extend(check_environment(
+            model=args.model,
+            profile=_SESSION["perfil"],
+            resolution=_res,
+        ))
 
     if args.list_agents:
         print_agents_list()
@@ -1453,8 +2014,9 @@ def main():
     # carrega e filtra tools
     all_tools = load_tools()
     tools = filter_tools(all_tools, agent_info["allowed_tools"])
-
     tools = filter_unsafe(tools, args.safe)
+    if _SESSION["perfil"] == PERFIL_LOCAL:
+        tools = filter_local_tools(tools, agent_info)
     if _SESSION["perfil"] == PERFIL_NUVEM:
         tools.pop("secondary_model", None)
 
@@ -1565,6 +2127,138 @@ def main():
 
     completer = make_completer(tools)
 
+    def _refresh_profile_if_needed() -> None:
+        """
+        Reconhece mudanças do Ollama sem reiniciar o Ciel.
+
+        - perfil local e o Ollama desapareceu → fallback para nuvem
+          (timeout isolado espera 2 falhas; "connection refused" cai na hora);
+        - perfil em fallback e o Ollama voltou → retoma o local sozinho.
+        """
+        nonlocal tools, schema, completer, agent_info
+
+        if not _SESSION.get("auto_refresh"):
+            return
+        current = _SESSION.get("resolution")
+        if current is None:
+            return
+
+        new = llm_runtime.refresh_profile(
+            current,
+            _SESSION.get("local_model") or args.model,
+            allow_autostart=False,
+            # sonda fresca: é isso que faz o Ollama subido agora ser
+            # reconhecido já no próximo turno, sem reiniciar
+            probe_ttl=0.0,
+        )
+        if new is None:
+            return
+
+        if new.needs_setup:
+            if not _SESSION.get("warned_local_down"):
+                _SESSION["warned_local_down"] = True
+                _print_setup_resolution(new)
+            return
+
+        if (new.mode, new.perfil, new.label) == (
+            current.mode, current.perfil, current.label
+        ):
+            return
+
+        if current.mode == "local" and new.mode in ("fallback", "local-missing"):
+            # "connection refused" é definitivo; timeout pode ser transitório
+            definitive = (
+                new.reason == "model_missing"
+                or "refused" in ((new.ollama.error if new.ollama else "") or "")
+            )
+            if not definitive:
+                misses = int(_SESSION.get("local_miss", 0)) + 1
+                _SESSION["local_miss"] = misses
+                if misses < 2:
+                    return
+
+        _apply_profile_resolution(
+            new,
+            auto_refresh=True,
+            local_intent=(
+                True if new.perfil == PERFIL_LOCAL
+                else bool(_SESSION.get("local_intent"))
+            ),
+        )
+        if new.local_model:
+            args.model = new.local_model
+        _SESSION["warned_local_down"] = False
+
+        # skills e regras de comportamento mudam entre local/nuvem
+        try:
+            agent_info = load_agent(args.agent, profile=new.perfil)
+        except FileNotFoundError:
+            pass
+
+        tools, schema = _reload_tools(agent_info, args.safe)
+        _apply_mcp_tools(tools, mcp_manager, agent_info)
+        schema = tools_schema(tools)
+        completer = make_completer(tools)
+
+        if new.mode == "local":
+            console.print(
+                f"  [ok]✓[/ok] Ollama voltou — perfil local reativado "
+                f"[muted]({escape(new.label)})[/muted]\n"
+            )
+        else:
+            _print_resolution_notices(new)
+
+    def _reload_provider_config_if_needed() -> None:
+        """
+        Detecta edição externa do `ciel_config.json` (provider/model) e recria
+        o cliente sem exigir reiniciar o Ciel.
+        """
+        nonlocal tools, schema, completer, agent_info
+
+        sig = _config_signature()
+        if sig is None or sig == _SESSION.get("config_signature"):
+            return
+        _SESSION["config_signature"] = sig
+
+        current = _SESSION.get("resolution")
+        if current is None or _SESSION.get("perfil") != PERFIL_NUVEM:
+            return   # perfil local já é reavaliado por _refresh_profile_if_needed
+
+        if current.mode == "fallback":
+            new = _resolve_session_roles(
+                args.model, PERFIL_LOCAL, allow_autostart=False,
+            )
+        else:
+            new = _resolve_session_roles(
+                args.model, PERFIL_NUVEM, allow_autostart=False,
+            )
+
+        if new.needs_setup:
+            _print_setup_resolution(new)
+            return
+
+        _apply_profile_resolution(
+            new,
+            auto_refresh=new.mode != "cloud",
+            local_intent=bool(_SESSION.get("local_intent")),
+        )
+        if new.local_model:
+            args.model = new.local_model
+
+        try:
+            agent_info = load_agent(args.agent, profile=new.perfil)
+        except FileNotFoundError:
+            pass
+        tools, schema = _reload_tools(agent_info, args.safe)
+        _apply_mcp_tools(tools, mcp_manager, agent_info)
+        schema = tools_schema(tools)
+        completer = make_completer(tools)
+
+        console.print(
+            f"  [ok]✓[/ok] configuração recarregada — "
+            f"[muted]{escape(new.label)}[/muted]\n"
+        )
+
     while True:
         try:
             user_input = _prompt_user(
@@ -1577,6 +2271,12 @@ def main():
 
         if not user_input:
             continue
+
+        # Reavalia agora, depois que o usuário voltou ao terminal: se ele
+        # subiu o Ollama enquanto o prompt estava parado, o turno já usa o
+        # perfil local (sem precisar sair e entrar do Ciel).
+        _reload_provider_config_if_needed()
+        _refresh_profile_if_needed()
 
         # ── modo build: linguagem natural escolhe um processo nativo ──────
         if _SESSION.get("modo") == "build" and not user_input.startswith("/"):
@@ -1737,22 +2437,54 @@ def main():
             if not arg_perfil:
                 roles = _SESSION.get("roles")
                 spec = getattr(roles, "orchestrator", None)
+                _ollama = llm_runtime.probe_ollama(timeout=1.0, force=True)
+                _ollama_line = (
+                    f"  [muted]ollama:[/muted] "
+                    f"{'[ok]● online[/ok]' if _ollama.running else '[err]○ offline[/err]'}"
+                    f"  [muted]{escape(_ollama.base_url)}[/muted]"
+                )
+                if _ollama.running:
+                    _model_ok = _ollama.has_model(
+                        _SESSION.get("local_model") or args.model
+                    )
+                    _ollama_line += (
+                        f"  ·  [muted]{len(_ollama.models)} modelo(s)[/muted]"
+                        + ("" if _model_ok else "  [warn](modelo atual não instalado)[/warn]")
+                    )
+
                 body = [
                     f"  [muted]perfil atual:[/muted] "
                     f"[white]{_SESSION['perfil']}[/white]   "
                     f"[muted]modo:[/muted] [white]{_SESSION.get('modo', 'chat')}[/white]",
                     f"  [muted]modelo:[/muted] "
                     f"{_SESSION.get('label') or args.model}",
+                    _ollama_line,
                     "",
                     "  [tool]/perfil local[/tool]   Ollama local + tool secondary_model",
                     "  [tool]/perfil nuvem[/tool]   orquestrador no provider de API",
                     "  [tool]/modo build[/tool]     construção com processos nativos",
                     "",
+                    "  [muted]se o Ollama não responder ou o modelo recusar a "
+                    "chamada, o perfil local cai para a nuvem configurada[/muted]",
                     "  [muted]a troca vale para esta sessão; para iniciar em "
                     "nuvem use --perfil nuvem[/muted]",
                 ]
                 if spec is not None:
                     body.insert(2, f"  [muted]orquestrador:[/muted] {spec.label}")
+                _current_res = _SESSION.get("resolution")
+                _health = getattr(_current_res, "health", None)
+                if _health is not None and not _health.ok:
+                    _detail = " ".join((_health.detail or "").split())[:120]
+                    body.insert(3, (
+                        f"  [muted]saúde do modelo:[/muted] "
+                        f"[err]{escape(_health.label)}[/err]"
+                        + (f"  [muted]{escape(_detail)}[/muted]" if _detail else "")
+                    ))
+                if _current_res is not None and _current_res.mode == "fallback":
+                    body.append(
+                        "  [warn]fallback automático ativo[/warn]  "
+                        "[muted](/perfil local quando o Ollama voltar)[/muted]"
+                    )
                 console.print(Panel(
                     "\n".join(body),
                     title="[tool]perfil[/tool]",
@@ -1770,27 +2502,40 @@ def main():
                 continue
 
             arg_norm = normalize_perfil(arg_perfil)
-            try:
-                _roles, _client, _label = _resolve_session_roles(
-                    args.model, arg_norm
-                )
-            except RuntimeError as exc:
+            _res = _resolve_session_roles(
+                args.model, arg_norm,
+                allow_autostart=arg_norm == PERFIL_LOCAL,
+            )
+
+            if _res.needs_setup:
+                _print_setup_resolution(_res)
                 console.print(
-                    f"  [{CLR_ERR}]✗ {escape(str(exc))}[/{CLR_ERR}]\n"
+                    "  [muted]dica: [tool]/connect[/tool] configura um provider "
+                    "sem sair do Ciel.[/muted]\n"
                 )
                 continue
 
-            _SESSION.update({
-                "perfil": _roles.perfil,
-                "label": _label,
-                "client": _client,
-                "roles": _roles,
-            })
-            if _roles.perfil != PERFIL_NUVEM and _SESSION.get("modo") == "build":
+            _apply_profile_resolution(
+                _res,
+                auto_refresh=arg_norm == PERFIL_LOCAL,
+                local_intent=arg_norm == PERFIL_LOCAL,
+            )
+            if _res.local_model:
+                args.model = _res.local_model
+                if _res.mode == "local":
+                    _start_local_warmup(_res.local_model)
+
+            if _res.perfil != PERFIL_NUVEM and _SESSION.get("modo") == "build":
                 _SESSION["modo"] = "chat"
                 console.print(
                     "  [warn]modo build exige perfil nuvem — voltando para chat.[/warn]"
                 )
+
+            # o prompt do agente (skills/regras) depende do perfil
+            try:
+                agent_info = load_agent(args.agent, profile=_SESSION["perfil"])
+            except FileNotFoundError:
+                pass
 
             tools, schema = _reload_tools(agent_info, args.safe)
             _apply_mcp_tools(tools, mcp_manager, agent_info)
@@ -1811,23 +2556,115 @@ def main():
                     "  [muted]secondary_model oculto nesta sessão; "
                     "o chat usa o provider cloud como orquestrador.[/muted]"
                 )
+            _print_resolution_notices(_res)
             console.print()
             continue
 
-        if user_input == "/model":
+        if user_input == "/model" or user_input.startswith("/model "):
+            _current_res = _SESSION.get("resolution")
+            _arg = user_input[len("/model"):].strip()
+            _force_local = _arg in ("--local", "local")
+            _em_fallback = (
+                _current_res is not None and _current_res.mode == "fallback"
+            )
+            # Perfil local lista o Ollama. No fallback, /model sem argumento
+            # mostra providers (é o perfil nuvem); /model --local (ou um nome)
+            # abre os modelos locais para recuperar o local.
+            _local_intent = (
+                _SESSION.get("perfil") != PERFIL_NUVEM
+                or bool(_SESSION.get("local_intent"))
+                or _force_local
+                or (_em_fallback and bool(_arg) and not _arg.startswith("-"))
+            )
+
+            # ── perfil local: escolhe entre os modelos do Ollama ───────────
+            if _local_intent:
+                _wanted = "" if _force_local else _arg
+                if not _wanted:
+                    _ollama_status = llm_runtime.probe_ollama(
+                        timeout=1.0, force=True
+                    )
+                    _wanted = _local_model_panel(
+                        _SESSION.get("local_model") or args.model,
+                        _ollama_status,
+                    )
+                    if not _wanted:
+                        continue
+
+                _res = _resolve_session_roles(
+                    _wanted, PERFIL_LOCAL,
+                    allow_autostart=False,
+                    force_probe=True,
+                )
+                if _res.needs_setup or _res.mode != "local":
+                    if _res.needs_setup:
+                        _print_setup_resolution(_res)
+                    else:
+                        _print_resolution_notices(_res)
+                    console.print(
+                        f"  [warn]'{escape(_wanted)}' não pôde ser usado — "
+                        f"mantendo o modelo atual.[/warn]\n"
+                    )
+                    continue
+
+                args.model = _wanted
+                _apply_profile_resolution(_res, auto_refresh=True, local_intent=True)
+                _persist_local_model(_wanted)
+                _start_local_warmup(_wanted)
+                _SESSION["warned_local_down"] = False
+                console.print(
+                    f"  [{CLR_OK}]✓[/{CLR_OK}] modelo local: "
+                    f"[tool]{escape(_wanted)}[/tool]\n"
+                )
+                continue
+
+            # ── perfil nuvem: providers externos (comportamento atual) ─────
+            if user_input.startswith("/model "):
+                console.print(
+                    "  [muted]no perfil nuvem, /model sem argumento escolhe "
+                    "o provider. Para trocar o modelo local, use /perfil local.[/muted]\n"
+                )
+                continue
+
             from trust.model_manager import (
                 list_configured_providers,
                 get_secondary_status,
                 activate_provider,
             )
 
-            _entries = list_configured_providers()
+            _entries = [
+                entry for entry in list_configured_providers()
+                if entry.provider_id != "ollama"
+            ]
             _status  = get_secondary_status()
+            _ollama  = llm_runtime.probe_ollama(timeout=1.0, force=True)
+            _local_model = _SESSION.get("local_model") or args.model
+            _current_res = _SESSION.get("resolution")
+
+            if _ollama.running:
+                _local_state = f"[ok]● online[/ok]  [muted]{len(_ollama.models)} modelo(s)[/muted]"
+                if not _ollama.has_model(_local_model):
+                    _local_state += "  [warn](modelo não instalado)[/warn]"
+                _health = getattr(_current_res, "health", None)
+                if _health is not None and not _health.ok:
+                    _local_state += f"  [warn]({escape(_health.label)})[/warn]"
+            else:
+                _local_state = f"[err]○ offline[/err]  [muted]{escape(_ollama.base_url)}[/muted]"
 
             _body_lines = [
-                f"  [muted]local      [/muted]  [tool]{args.model}[/tool]",
+                f"  [muted]local      [/muted]  [tool]{escape(_local_model)}[/tool]"
+                f"  {_local_state}",
                 f"  [muted]secundário [/muted]  {_status.label}",
             ]
+            if _current_res is not None and _current_res.mode == "fallback":
+                _body_lines.append(
+                    "  [warn]perfil atual em fallback[/warn]  "
+                    "[muted](Ollama indisponível)[/muted]"
+                )
+                _body_lines.append(
+                    "  [muted]modelos locais do Ollama: [/muted]"
+                    "[tool]/model --local[/tool]"
+                )
 
             if _entries:
                 _body_lines += ["", "  [muted]providers configurados:[/muted]"]
@@ -1841,6 +2678,9 @@ def main():
                         f"{_key_badge}{_act_badge}"
                     )
                 _body_lines += ["", "  [muted]/connect[/muted]  adicionar ou atualizar provider"]
+                _body_lines.append(
+                    "  [muted]modelos do Ollama: /perfil local, depois /model[/muted]"
+                )
             else:
                 _body_lines += [
                     "",
@@ -1897,84 +2737,95 @@ def main():
                     "  [muted]salvo em ciel_config.json"
                     " · chave lida de ~/.ciel/secrets.json[/muted]"
                 )
+                _current_res = _SESSION.get("resolution")
+                if _current_res is not None and _current_res.mode == "fallback":
+                    _new_res = _resolve_session_roles(
+                        args.model, "local",
+                        allow_autostart=False,
+                    )
+                    if not _new_res.needs_setup and _new_res.mode == "fallback":
+                        _apply_profile_resolution(
+                            _new_res,
+                            auto_refresh=True,
+                            local_intent=bool(_SESSION.get("local_intent")),
+                        )
+                        console.print(
+                            f"  [{CLR_OK}]✓[/{CLR_OK}] fallback agora usa: "
+                            f"[muted]{escape(_new_res.label)}[/muted]"
+                        )
+                elif _SESSION.get("perfil") == PERFIL_NUVEM:
+                    # troca de provider no perfil nuvem precisa recriar o
+                    # cliente do orquestrador agora — senão a sessão continua
+                    # batendo no provider/chave antigos até reiniciar.
+                    _new_res = _resolve_session_roles(
+                        args.model, PERFIL_NUVEM,
+                        allow_autostart=False,
+                        force_probe=True,
+                    )
+                    if not _new_res.needs_setup:
+                        _apply_profile_resolution(_new_res, auto_refresh=False)
+                        console.print(
+                            f"  [{CLR_OK}]✓[/{CLR_OK}] orquestrador agora usa: "
+                            f"[muted]{escape(_new_res.label)}[/muted]"
+                        )
+                else:
+                    # perfil local: o provider ativo atende o secondary_model
+                    try:
+                        from llm.roles import load_roles
+                        _SESSION["roles"] = load_roles(
+                            args.model, perfil=PERFIL_LOCAL
+                        )
+                    except Exception:
+                        pass
             console.print()
             continue
 
         if user_input == "/connect":
             # ── configuração de provedor de modelo secundário ──────────────
-            import getpass as _getpass
-            from trust.secrets import secrets as _sm
-
-            _prov_path = Path(__file__).parent / "providers.json"
-            try:
-                _prov_list = json.loads(_prov_path.read_text(encoding="utf-8"))["providers"]
-            except Exception:
-                console.print(f"  [{CLR_ERR}]providers.json não encontrado.[/{CLR_ERR}]")
-                console.print()
-                continue
-
-            # lista provedores com índice
-            console.print()
-            console.print(Panel(
-                "\n".join(
-                    f"  [{CLR_OK}]{i+1:2}[/{CLR_OK}]  [white]{p['name']}[/white]"
-                    + (f"  [muted]({p['notes']})[/muted]" if p.get("notes") else "")
-                    for i, p in enumerate(_prov_list)
-                ),
-                title="[tool]conectar provedor[/tool]",
-                border_style=CLR_BORDER,
-                padding=(0, 1),
-            ))
-            console.print()
-
-            _idx_str = Prompt.ask("  Número do provedor (Enter = cancelar)").strip()
-            if not _idx_str:
-                console.print("  [muted]cancelado.[/muted]")
-                console.print()
-                continue
-            try:
-                _idx = int(_idx_str) - 1
-                assert 0 <= _idx < len(_prov_list)
-            except Exception:
-                console.print(f"  [{CLR_ERR}]opção inválida.[/{CLR_ERR}]")
-                console.print()
-                continue
-
-            _prov = _prov_list[_idx]
-            _pid  = _prov["id"]
-
-            # base_url — usa default ou pede se for custom/vazio
-            _default_url = _prov.get("base_url", "")
-            if _default_url and _pid != "custom":
-                _base_url = _default_url
-                console.print(f"  [muted]url:[/muted] {_base_url}")
-            else:
-                _base_url = Prompt.ask("  URL base da API").strip()
-
-            # model — sempre pede, mostra default como sugestão
-            _default_model = _prov.get("model", "")
-            _model_prompt = f"  Modelo" + (f" [muted](Enter = {_default_model})[/muted]" if _default_model else "")
-            console.print()
-            console.print(_model_prompt)
-            _model_name = Prompt.ask("  ❯").strip() or _default_model
-
-            # api key — mascarada, sempre pede se o provedor precisar
-            _api_key = ""
-            if _prov.get("needs_key", True):
-                if _prov.get("key_url"):
-                    console.print(f"  [muted]obtenha sua chave em: {_prov['key_url']}[/muted]")
-                console.print()
-                _api_key = _getpass.getpass("  API key (oculta): ").strip()
-
-            if not _base_url or not _model_name:
-                console.print(f"  [{CLR_ERR}]URL e modelo são obrigatórios.[/{CLR_ERR}]")
-                console.print()
-                continue
-
-            _sm.save_provider(_pid, base_url=_base_url, model=_model_name, api_key=_api_key)
-            console.print(f"  [{CLR_OK}]✓[/{CLR_OK}] [white]{_prov['name']}[/white] configurado — modelo: [tool]{_model_name}[/tool]")
-            console.print(f"  [muted]credenciais salvas em ~/.ciel/secrets.json (chave não exibida)[/muted]")
-            console.print()
+            if _connect_provider_flow():
+                _current_res = _SESSION.get("resolution")
+                if _current_res is not None and _current_res.mode == "fallback":
+                    # o provider recém-conectado pode ser o novo fallback
+                    _new_res = _resolve_session_roles(
+                        args.model, "local",
+                        allow_autostart=False,
+                        force_probe=True,
+                    )
+                    if not _new_res.needs_setup and _new_res.mode == "fallback":
+                        _apply_profile_resolution(
+                            _new_res,
+                            auto_refresh=True,
+                            local_intent=bool(_SESSION.get("local_intent")),
+                        )
+                        console.print(
+                            f"  [{CLR_OK}]✓[/{CLR_OK}] fallback atualizado: "
+                            f"[muted]{escape(_new_res.label)}[/muted]"
+                        )
+                        console.print()
+                elif _SESSION.get("perfil") == PERFIL_NUVEM:
+                    # perfil nuvem explícito: o provider ativo é o orquestrador
+                    _new_res = _resolve_session_roles(
+                        args.model, PERFIL_NUVEM,
+                        allow_autostart=False,
+                        force_probe=True,
+                    )
+                    if not _new_res.needs_setup:
+                        _apply_profile_resolution(_new_res, auto_refresh=False)
+                        console.print(
+                            f"  [{CLR_OK}]✓[/{CLR_OK}] orquestrador atualizado: "
+                            f"[muted]{escape(_new_res.label)}[/muted]"
+                        )
+                        console.print()
+                else:
+                    # perfil local: o provider ativo atende o secondary_model
+                    try:
+                        from llm.roles import load_roles
+                        _SESSION["roles"] = load_roles(
+                            args.model, perfil=PERFIL_LOCAL
+                        )
+                    except Exception:
+                        pass
+                _SESSION["config_signature"] = _config_signature()
             continue
 
         if user_input == "/tools-extras":

@@ -89,21 +89,38 @@ Formatos: `.pdf`, `.txt`, `.md` e URLs. → [Fontes](sources.md)
 
 | Comando | Ação |
 |---|---|
-| `/model` | mostra modelo local/secundário e providers; escolher um número ativa |
-| `/model <nome>` | troca o modelo local (Ollama) |
-| `/connect` | conecta ou atualiza um provider do modelo secundário |
-| `/perfil` | mostra o perfil da sessão (local/nuvem) e o modo |
-| `/perfil <local\|nuvem>` | troca o orquestrador da sessão |
+| `/model` | **perfil local:** lista os modelos do Ollama instalados nesta máquina e troca o modelo; **perfil nuvem/fallback:** lista os providers conectados e ativa um |
+| `/model --local` | abre a lista de modelos do Ollama mesmo no perfil nuvem/fallback (útil para sair do fallback) |
+| `/model <nome>` | troca o modelo local (Ollama) — no perfil local ou no fallback |
+| `/connect` | conecta e ativa um provider de nuvem (no local, ele atende a tool `secondary_model`; na nuvem, vira o orquestrador) |
+| `/perfil` | mostra o perfil da sessão (local/nuvem), o modo e o status do Ollama |
+| `/perfil <local\|nuvem>` | troca o orquestrador da sessão (local cai para a nuvem se o Ollama não responder) |
+
+> O fallback automático está descrito em
+> [secondary-model.md](secondary-model.md#fallback-automático-quando-o-ollama-não-está-disponível).
+
+> **Por que `/connect` continua disponível no perfil local:** ele configura o
+> provider da tool `secondary_model` (delegação de tarefas complexas). No
+> perfil nuvem, o mesmo provider vira o orquestrador. O `/model` é que muda de
+> significado: lista modelos do Ollama no local e providers na nuvem.
+
+> **Fallback:** quando o Ollama/modelo local não responde, as mensagens (e o
+> `/perfil`) avisam; `/model` lista os providers. Use `/model --local` para
+> escolher um modelo do Ollama e voltar ao local, ou `/perfil local` para
+> deixar a intenção explícita.
 
 → [Modelo secundário](secondary-model.md) · [Perfis e modos](processos.md#perfil)
 
 ### Contexto do modelo (`num_ctx`)
 
-A partir desta versão o Ciel manda `options.num_ctx` em cada chamada ao Ollama,
-com o valor de `contexto.teto_tokens` do `ciel_config.json` (default: 100k no
-perfil local — `gemma4:cloud` fica em 64k via `por_modelo` — e 128k na nuvem).
-Sem isso valia o default do servidor Ollama, que costuma ser bem menor que a
-janela do modelo — e o corte acontecia sem aviso.
+A partir desta versão o Ciel manda `options.num_ctx` em cada chamada ao Ollama.
+O valor de `contexto.teto_tokens` do `ciel_config.json` é o **teto** (default:
+100k no perfil local — `gemma4:cloud` fica em 64k via `por_modelo` — e 128k na
+nuvem), mas a janela efetiva acompanha o tamanho do prompt, com margem para a
+resposta. Sem isso valia o default do servidor Ollama, que costuma ser bem menor
+que a janela do modelo — e o corte acontecia sem aviso. Além disso, pedir 100k
+para um prompt de 13k alocava um KV cache enorme e fazia modelos pequenos
+estourarem o timeout no primeiro load.
 
 Para conferir/ajustar:
 
@@ -153,13 +170,14 @@ o modo `build`. Ver [multitask.md](multitask.md).
 |---|---|
 | `--cli` / `--tui` | força a interface (mutuamente exclusivas) |
 | `--agent <nome>` | persona inicial |
-| `--model <nome>` | modelo local do Ollama |
-| `--perfil <local\|nuvem>` | orquestrador da sessão |
+| `--model <nome>` | modelo local do Ollama (também fica salvo como `local_model`) |
+| `--perfil <local\|nuvem>` | orquestrador da sessão (padrão: nuvem) |
 | `--modo <chat\|build>` | modo da sessão (build exige nuvem) |
 | `--safe` | remove as tools de execução arbitrária do schema |
 | `--auto` | não pede confirmação para criação de tools (só CLI) |
 | `--task <arquivo.md>` | executa a task em modo headless e sai (só CLI) |
 | `--list-agents` | lista as personas e sai (só CLI) |
+| `--connect` | configura um provider de nuvem e sai — não exige Ollama nem modelo (só CLI) |
 | `--no-queue` | desativa o `task_runner` e chama o agente direto (só CLI) |
 | `--reset-password` | gera nova senha do server web; `--sim` dispensa confirmação |
 

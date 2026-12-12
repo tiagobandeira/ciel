@@ -83,6 +83,40 @@ class TestToolsDoPerfil:
         assert "secondary_model" in tools
 
 
+class TestFeedbackDeErro:
+    def test_402_nao_culpa_o_ollama(self):
+        result = AgentResult(
+            "error",
+            "Erro de conexão com Ollama: 402 Client Error: Payment Required",
+        )
+        msg = cli._resolve_result_message(result)
+
+        assert "402" in msg
+        assert "Ollama não está respondendo" not in msg
+        assert "/perfil nuvem" in msg
+
+    def test_403_do_provider_nuvem_nao_culpa_ollama(self):
+        cli._SESSION.update(perfil="nuvem", client=object())
+        msg = cli._resolve_result_message(AgentResult(
+            "error",
+            "Erro do provedor de modelo (HTTP 403) com o cliente de modelo: "
+            "403 Client Error: Forbidden for url: "
+            "https://integrate.api.nvidia.com/v1/chat/completions",
+        ))
+
+        assert "provider de nuvem" in msg
+        assert "/connect" in msg
+        assert "ollama.com" not in msg.lower()
+        assert "modelo local" not in msg.lower()
+
+    def test_404_sugere_trocar_modelo(self):
+        msg = cli._resolve_result_message(
+            AgentResult("error", "model 'x' not found")
+        )
+        assert "/model" in msg
+        assert "ollama pull" in msg
+
+
 class TestEnvironmentNuvem:
     def test_nuvem_nao_verifica_ollama(self, monkeypatch):
         roles = SimpleNamespace(

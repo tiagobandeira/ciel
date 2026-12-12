@@ -193,7 +193,8 @@ def test_run_agent_passa_num_ctx_do_perfil_local(monkeypatch):
     result = run_agent("oi", {}, [], "gemma4:cloud", AGENT)
 
     assert result.status == "done"
-    assert capturado["num_ctx"] == contexto.teto_tokens("local", "gemma4:cloud")
+    assert capturado["num_ctx"] <= contexto.teto_tokens("local", "gemma4:cloud")
+    assert capturado["num_ctx"] >= 4096
 
 
 def test_compactacao_roda_no_perfil_local(monkeypatch):
@@ -227,8 +228,10 @@ def test_call_model_passa_num_ctx(monkeypatch):
     capturado = {}
 
     class FakeOllama:
-        def __init__(self, url, timeout=120, num_ctx=None):
+        def __init__(self, url, timeout=120, num_ctx=None, keep_alive=None):
             capturado["num_ctx"] = num_ctx
+            capturado["timeout"] = timeout
+            capturado["keep_alive"] = keep_alive
 
         def chat(self, messages, model=None):
             return ChatResult("{}", 1, 1)

@@ -1,25 +1,24 @@
 """
 environment.py — Verificação de ambiente do Ciel.
 
-Chamado no início do main() antes de qualquer outra inicialização.
-Checks bloqueantes (Ollama) encerram com sys.exit(1).
-Checks informativos (modelo secundário) apenas exibem aviso e continuam.
+Chamado pela CLI depois que `llm/runtime.py` decidiu o perfil efetivo. O
+runtime já resolveu o fallback (Ollama → provider de nuvem); aqui ficam só os
+avisos e o caso legado de chamada direta, sem resolução.
 
 Uso:
     from environment import check_environment
-    warnings = check_environment(model="gemma4:cloud")
+    warnings = check_environment(model="gemma4:cloud", resolution=res)
     # warnings é uma lista de strings para exibir após o header principal
 """
 
-import json
 import os
 
+from llm import runtime as llm_runtime
 from llm.roles import PERFIL_NUVEM, normalize_perfil
 import sys
-from pathlib import Path
 
-import requests
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.theme import Theme
 
@@ -33,12 +32,7 @@ _THEME = Theme({
 })
 _console = Console(theme=_THEME)
 
-OLLAMA_BASE      = "http://localhost:11434"
-OLLAMA_TAGS_URL  = f"{OLLAMA_BASE}/api/tags"
-CONFIG_PATH      = Path("ciel_config.json")
-CONFIG_EXAMPLE   = Path("ciel_config.example.json")
 ENV_KEY_NAME     = "SECONDARY_MODEL_API_KEY"
-PLACEHOLDER_KEY  = "SUA_CHAVE_AQUI"
 TIMEOUT          = 3   # segundos — check rápido, não deve travar o startup
 
 
@@ -49,34 +43,22 @@ def _check_ollama_running() -> tuple[bool, list[str]]:
     Tenta acessar /api/tags do Ollama.
     Retorna (rodando, lista_de_modelos).
     """
-    try:
-        resp = requests.get(OLLAMA_TAGS_URL, timeout=TIMEOUT)
-        resp.raise_for_status()
-        data   = resp.json()
-        models = [m["name"] for m in data.get("models", [])]
-        return True, models
-    except requests.ConnectionError:
-        return False, []
-    except requests.Timeout:
-        return False, []
-    except Exception:
-        return False, []
-
-
-def _model_base(name: str) -> str:
-    """Retorna o nome base do modelo sem tag de versão para comparação flexível."""
-    return name.split(":")[0].lower()
+    status = llm_runtime.probe_ollama(
+        llm_runtime.ollama_base_from_config(),
+        timeout=TIMEOUT,
+        force=True,
+    )
+    return status.running, list(status.models)
 
 
 def _model_exists(requested: str, available: list[str]) -> bool:
     """
-    Verifica se o modelo solicitado está disponível.
-    Aceita match exato ('gemma4:cloud') ou por base ('gemma4').
+    Verifica se o modelo solicitado está realmente disponível.
+
+    `gemma4:cloud` NÃO conta como presente só porque `gemma4:e2b` está
+    instalado — o Ollama falharia ao carregar. Sem tag, vale o `:latest`.
     """
-    if requested in available:
-        return True
-    req_base = _model_base(requested)
-    return any(_model_base(m) == req_base for m in available)
+    return llm_runtime.model_available(requested, available)
 
 
 def _check_secondary_config() -> list[str]:
@@ -116,22 +98,46 @@ def _check_secondary_config() -> list[str]:
     ]
 
 
+def _print_setup_resolution(resolution) -> None:
+    """Mostra as instruções de uma resolução que não conseguiu um modelo."""
+    lines = "\n".join(f"  {escape(line)}" for line in resolution.notices)
+    _console.print(Panel(
+        f"[err]✗[/err] {escape(resolution.setup_title)}\n\n{lines}",
+        border_style="err",
+        padding=(0, 2),
+    ))
+
+
 # ── função principal ──────────────────────────────────────────────────────────
 
-def check_environment(model: str = "gemma4:cloud", profile: str = "local") -> list[str]:
+def check_environment(
+    model: str = "",
+    profile: str = "local",
+    *,
+    resolution=None,
+) -> list[str]:
     """
     Verifica o ambiente antes de iniciar o Ciel.
 
     Perfil `nuvem`: não exige Ollama; exige um provider secundário
     configurado (o orquestrador é o modelo cloud).
-    Perfil `local`: comportamento histórico — Ollama é bloqueante.
+    Perfil `local`: comportamento histórico — Ollama é bloqueante, a menos
+    que `resolution` já tenha decidido o fallback para nuvem.
+
+    `resolution` é o `llm.runtime.ProfileResolution` do startup. Quando
+    presente, evita sondar o Ollama de novo e evita sair em loop quando o
+    fallback já foi aplicado.
 
     Retorna lista de strings de aviso (modelo secundário) para
     o chamador exibir após o header principal. Lista vazia = sem avisos.
     Cada string é uma linha única — sem quebras internas.
     """
     profile = normalize_perfil(profile)
+
     if profile == PERFIL_NUVEM:
+        if resolution is not None and not resolution.needs_setup:
+            return []
+
         try:
             from llm.roles import load_roles
 
@@ -150,9 +156,12 @@ def check_environment(model: str = "gemma4:cloud", profile: str = "local") -> li
             _console.print(Panel(
                 "[err]✗[/err] perfil nuvem exige um provider secundário\n"
                 "\n"
-                "  Configure com [muted]/connect[/muted] (ou variável de "
-                "ambiente) e tente de novo.\n"
-                "  Para usar o Ollama local: [muted]--perfil local[/muted]",
+                "  Configure com [muted]/connect[/muted] "
+                "(ou [muted]python ciel.py --connect[/muted]).\n"
+                "  Modelos gratuitos: nemotron e GLM (NVIDIA Build), "
+                "':free' (OpenRouter).\n"
+                "  Para usar o Ollama local: [muted]--perfil local[/muted]\n"
+                "  Guia: [muted]docs/secondary-model.md[/muted]",
                 border_style="err",
                 padding=(0, 2),
             ))
@@ -160,18 +169,38 @@ def check_environment(model: str = "gemma4:cloud", profile: str = "local") -> li
 
         return []
 
+    # ── resolução já decidida pelo runtime ──────────────────────────────────
+    if resolution is not None:
+        if resolution.needs_setup:
+            _print_setup_resolution(resolution)
+            sys.exit(1)
+
+        if resolution.mode == "fallback":
+            # o orquestrador é o provider cloud; nada de Ollama neste turno
+            return []
+
+        if resolution.mode == "local":
+            # o runtime já validou serviço + modelo
+            return _check_secondary_config()
+
     # ── 1. Ollama acessível? ──────────────────────────────────────────────────
     running, available_models = _check_ollama_running()
+    _base = llm_runtime.ollama_base_from_config()
 
     if not running:
         _console.print(Panel(
-            "[err]✗[/err] Ollama não acessível em [muted]localhost:11434[/muted]\n"
+            f"[err]✗[/err] Ollama não acessível em [muted]{escape(_base)}[/muted]\n"
             "\n"
             "  Se já instalado, inicie o serviço:\n"
             "  [muted]Windows/macOS[/muted]  procure o ícone do Ollama na bandeja do sistema\n"
             "  [muted]Linux       [/muted]  ollama serve\n"
             "\n"
-            "  Se não instalado: [muted]https://ollama.com/download[/muted]",
+            "  Se não instalado: [muted]https://ollama.com/download[/muted]\n"
+            "\n"
+            "  [warn]Sem Ollama?[/warn] configure um provider de nuvem gratuito:\n"
+            "  [muted]/connect[/muted]  ou  [muted]python ciel.py --connect[/muted]\n"
+            "  Modelos recomendados: nemotron e GLM (NVIDIA Build).\n"
+            "  Guia: [muted]docs/secondary-model.md[/muted]",
             border_style="err",
             padding=(0, 2),
         ))
@@ -186,7 +215,10 @@ def check_environment(model: str = "gemma4:cloud", profile: str = "local") -> li
             "  [muted]ollama pull gemma4:cloud[/muted]\n"
             "\n"
             "  Ou um modelo local (~3.5 GB, roda offline):\n"
-            "  [muted]ollama pull gemma4:e2b-it-qat[/muted]",
+            "  [muted]ollama pull gemma4:e2b-it-qat[/muted]\n"
+            "\n"
+            "  Ou configure a nuvem: [muted]/connect[/muted] · "
+            "[muted]docs/secondary-model.md[/muted]",
             border_style="err",
             padding=(0, 2),
         ))
@@ -201,7 +233,10 @@ def check_environment(model: str = "gemma4:cloud", profile: str = "local") -> li
             f"  Disponíveis: [muted]{models_fmt}[/muted]\n"
             "\n"
             f"  Baixe com:  [muted]ollama pull {model}[/muted]\n"
-            f"  Ou use:     [muted]python ciel.py --model {available_models[0]}[/muted]",
+            f"  Ou use:     [muted]python ciel.py --model {available_models[0]}[/muted]\n"
+            "\n"
+            "  Sem modelo local? [muted]/connect[/muted] configura a nuvem\n"
+            "  [muted]docs/secondary-model.md[/muted]",
             border_style="err",
             padding=(0, 2),
         ))

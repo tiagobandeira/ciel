@@ -240,9 +240,10 @@ def _call_secondary(prompt: str) -> str | None:
     Resolução de api_key: env var → secrets.json (via /connect) → ciel_config.json.
     """
     import requests as _req
+    from llm.client import normalize_openai_base
 
     cfg         = _load_config()
-    base_url    = cfg.get("base_url", "").rstrip("/")
+    base_url    = normalize_openai_base(cfg.get("base_url", ""))
     model       = cfg.get("model", "")
     api_key_env = cfg.get("api_key_env", "SECONDARY_MODEL_API_KEY")
     timeout     = cfg.get("timeout", 180)

@@ -11,8 +11,8 @@ O CIEL opera com dois modelos distintos com papéis complementares:
 
 | Papel | Modelo | Responsabilidade |
 |---|---|---|
-| **Orquestrador** | Gemma4 via Ollama (local) | Recebe o input do usuário, decide quais tools usar, gerencia o loop agêntico |
-| **Secundário** | Qualquer API OpenAI-compatible (externo) | Resolve tarefas que exigem raciocínio complexo ou contexto extenso |
+| **Orquestrador** | provider de nuvem (padrão) ou modelo local (`/perfil local`) | Recebe o input do usuário, decide quais tools usar, gerencia o loop agêntico |
+| **Secundário** | Qualquer API OpenAI-compatible (externo) | Resolve tarefas que exigem raciocínio complexo ou contexto extenso; no perfil local é acionado pela tool `secondary_model` |
 
 O orquestrador **não é substituído** — ele continua no controle. O modelo secundário
 é chamado como uma tool quando o orquestrador julga necessário, retorna o resultado,
@@ -81,10 +81,114 @@ por ele.
 | `providers.json` | catálogo de providers conhecidos, usado pelo `/connect` |
 | `~/.ciel/secrets.json` | credenciais dos providers configurados — gerenciado por `trust/secrets.py`, fora do repositório |
 | `trust/model_manager.py` | lógica de listagem/ativação de provider usada por `/model` |
+| `llm/runtime.py` | detecção do Ollama + fallback automático para o provider de nuvem |
 | `ciel_config.example.json` | template público de referência (formato legado) |
 | `data/secondary_quota.json` | uso em tokens por sessão |
 | `data/secondary_limite.json` | último limite que barrou uma chamada (usuário ou provedor) |
 | `data/user/secondary_response_*.md` | respostas longas salvas automaticamente |
+
+---
+
+## Fallback automático quando o Ollama não está disponível
+
+O perfil **nuvem é o padrão** e não sonda nem inicia o Ollama. O fallback
+acontece quando você pede o perfil local (`--perfil local` ou `/perfil local`):
+
+1. sonda o Ollama (`/api/tags`, timeout curto);
+2. se ele não responder, tenta subir `ollama serve` automaticamente
+   (`ollama_autostart`, espera até `ollama_start_timeout` segundos);
+3. escolhe o modelo local: `--model` explícito, o último `local_model` salvo
+   ou o primeiro modelo que roda nesta máquina (nunca um `:cloud` remoto);
+4. se o modelo pedido for remoto (`:cloud`), faz uma chamada mínima para
+   confirmar que ele realmente responde — aparecer no `/api/tags` não basta;
+5. se o serviço continuar fora, **se o modelo não estiver instalado** ou
+   **se ele recusar a chamada** (ex.: `HTTP 402 Payment Required` de um modelo
+   `:cloud` que deixou de ser gratuito), usa o provider de nuvem já configurado
+   e segue a sessão;
+6. se não houver provider configurado, mostra as instruções e oferece o
+   `/connect` na hora (sem sair do Ciel).
+
+O provider escolhido para o fallback é, nesta ordem:
+
+1. o provider ativo do `ciel_config.json` (o que `/connect` ativa);
+2. um provider já conectado em `~/.ciel/secrets.json` (o que `/connect` salva),
+   priorizando NVIDIA Build, OpenRouter, Groq e 9router — e, dentro deles,
+   modelos gratuitos recomendados (`nemotron`, `glm`, `deepseek`, `qwen`);
+3. nada — aí o Ciel explica como configurar e oferece o `/connect`.
+
+Na prática:
+
+```text
+O Ollama não respondeu em http://localhost:11434.
+Usando o perfil nuvem: nvidia · nemotron-3-ultra-550b-a55b.
+Voltar ao local: /perfil local   ·   trocar de provider: /connect
+Quando o Ollama voltar, o Ciel retoma o perfil local sozinho.
+```
+
+Ou, para o caso do modelo remoto listado mas sem acesso:
+
+```text
+O modelo 'gemma4:cloud' está listado no Ollama, mas recusou a chamada (HTTP 402).
+Isso costuma acontecer com modelo remoto pago/expirado (ex.: ':cloud').
+Usando o perfil nuvem: nvidia · nemotron-3-ultra-550b-a55b.
+Escolher outro modelo local: /model --local   ·   fixar a nuvem: /perfil nuvem
+```
+
+Não precisa reiniciar a sessão. A cada turno o Ciel reavalia o Ollama: se
+ele voltar, o perfil local é retomado automaticamente; se cair no meio de uma
+sessão local, o fallback assume depois de duas falhas seguidas (para não
+piscar por causa de um timeout isolado).
+
+### Primeiro carregamento do modelo local
+
+Na primeira chamada, o Ollama precisa carregar o modelo na RAM; em CPU isso
+pode levar minutos antes do primeiro token. Por isso:
+
+- `local_timeout` (padrão **600s**) vale para a chamada local;
+- `local_keep_alive` (padrão **30m**) mantém o modelo carregado entre turnos;
+- `local_enxuto` (padrão **true**) usa um prompt curto + ~18 tools essenciais
+  no perfil local, reduzindo o prompt de ~14,7k para ~4,8k tokens — é o que
+  torna o primeiro turno viável em CPU. Com GPU/máquina forte, use
+  `"local_enxuto": false` para o prompt completo e todas as tools;
+- o `num_ctx` efetivo acompanha o prompt (~10k no exemplo acima, não 100k),
+  então o KV cache alocado é bem menor.
+
+> O `/api/chat` do Ollama é síncrono: ele carrega o modelo, processa o prompt
+> e só então gera a resposta. O Ciel não consegue separar "carregando" de
+> "processando" nessa chamada; por isso o `local_warmup` carrega o modelo em
+> uma thread ao entrar no perfil local, tirando o load do primeiro turno. O
+> processamento do prompt continua na primeira mensagem.
+
+### Chaves no `ciel_config.json`
+
+| Campo | Padrão | O que faz |
+|---|---|---|
+| `fallback_nuvem` | `true` | cai para a nuvem quando o Ollama não atende; `false` restaura o erro bloqueante |
+| `ollama_autostart` | `true` | tenta iniciar `ollama serve` quando a URL é local |
+| `ollama_start_timeout` | `10` | segundos de espera pelo serviço antes do fallback |
+| `ollama_model_check` | `true` | valida modelos remotos (`:cloud`) com uma chamada mínima antes de usar o local |
+| `ollama_model_check_timeout` | `10` | timeout dessa chamada de validação |
+| `local_timeout` | `600` | timeout de cada chamada ao modelo local (load + prompt + resposta) |
+| `local_keep_alive` | `30m` | tempo que o Ollama mantém o modelo carregado entre turnos |
+| `local_enxuto` | `true` | prompt curto + tools essenciais no local; `false` usa o prompt/tools completos |
+| `local_warmup` | `true` | ao entrar no local, carrega o modelo em segundo plano (thread) |
+| `ollama_url` | `http://localhost:11434` | URL do Ollama (também aceita `CIEL_OLLAMA_URL`) |
+
+Para forçar o comportamento antigo (só local, erro se faltar): `"fallback_nuvem": false`.
+Para usar a nuvem de propósito, sem tentar o local: `--perfil nuvem` ou `/perfil nuvem`.
+
+### Sem nada configurado
+
+Se o Ollama não estiver disponível e nenhum provider estiver conectado, aparece
+um painel com dois caminhos:
+
+- **local:** abrir o Ollama / `ollama serve` e `ollama pull <modelo>`;
+- **nuvem (grátis):** `/connect` dentro do Ciel ou `python ciel.py --connect`
+  fora dele; escolha NVIDIA Build (gratuito com cota) ou OpenRouter
+  (modelos `:free`).
+
+Depois de conectar, a sessão já continua sem reiniciar. O passo a passo
+completo está em [Configuração passo a passo](#configuração-passo-a-passo).
 
 ---
 
@@ -137,31 +241,54 @@ Dentro do Ciel (CLI ou TUI), rode `/connect` — não precisa mais editar `ciel_
 
 A chave nunca aparece na tela nem é salva em `ciel_config.json` — ela fica em `~/.ciel/secrets.json`, fora do repositório. Providers que não precisam de chave (locais, como o 9router) pulam essa etapa.
 
+> Se você colar a URL completa do endpoint (`https://.../v1/chat/completions`), o Ciel normaliza para a raiz versionada (`https://.../v1`) antes de salvar. Guardar a URL completa faz o código concatenar `/chat/completions` duas vezes e o provider responde 403/404.
+
 > A lista que aparece no `/connect` vem de `providers.json`, na raiz do projeto — a tabela do passo 1 é só um resumo dos mais comuns. Na TUI, `/connect` (ou `F5`) abre o mesmo fluxo como um modal, com os mesmos campos.
 
-### 4. Ative com `/model`
+### 4. O provider já fica ativo
 
-`/connect` só salva a credencial — quem decide qual provider está ativo é o `/model`:
+O `/connect` salva a credencial **e ativa** o provider em `ciel_config.json`.
+No perfil nuvem ele vira o orquestrador; no perfil local ele atende a tool
+`secondary_model`. Para trocar entre providers já conectados no perfil nuvem,
+use `/model`:
 
 ```
 > /model
 
   local        gemma4:e2b-it-qat
-  secundário   não configurado
+  secundário   nvidia · deepseek-v4-flash-0731
 
   providers configurados:
-   1  nvidia          deepseek-v4-flash-0731
+   1  nvidia          deepseek-v4-flash-0731   ← ativo
    2  openrouter      qwen3-235b-a22b:free
 
   /connect  adicionar ou atualizar provider
-
- Número para ativar (Enter = manter atual): 1
-
- ✓ modelo secundário atualizado  nvidia · deepseek-v4-flash-0731
- salvo em ciel_config.json · chave lida de ~/.ciel/secrets.json
 ```
 
-`/model` sem argumento também serve pra conferir o status a qualquer momento — mostra o modelo local, o secundário ativo (ou `não configurado`) e todos os providers já conectados, com `← ativo` marcando o atual. `/model <nome>` continua trocando o modelo **local** (Ollama) direto, sem abrir esse painel. Na TUI, o mesmo comando (ou `F5`) abre um modal equivalente — selecionar um provider na lista já ativa na hora.
+No **perfil local**, `/model` lista os modelos que estão realmente instalados
+no Ollama (modelos `:cloud` remotos ficam de fora) e troca na hora. No
+**perfil nuvem**, `/model` lista os providers conectados e ativa um. No
+**fallback**, o banner mostra `perfil: nuvem (fallback)` e `/model` lista os
+providers; para escolher um modelo local e sair do fallback, use
+`/model --local`. Essa separação evita misturar "modelo que roda aqui" com
+"modelo que vem de fora":
+
+```text
+/perfil local
+/model              # modelos do Ollama instalados nesta máquina
+/model gemma3:1b    # troca direto
+
+/perfil nuvem
+/model              # providers conectados
+
+# fallback ativo (Ollama/modelo local fora)
+/model --local      # lista os modelos do Ollama para voltar ao local
+```
+
+`/connect` continua disponível no perfil local de propósito: é ele que
+configura o provider da tool `secondary_model` (delegação de tarefas
+complexas). A diferença é só quem usa o provider: a tool no local, o
+orquestrador na nuvem.
 
 > Como a chave não precisa mais ficar em `ciel_config.json` pra usar um provider configurado via `/connect`, o arquivo passou a guardar só `provider_id`, `base_url` e `model` nesse fluxo. Ele continua no `.gitignore` por ser config específica de cada ambiente — e ainda pode guardar a chave direto, se você preferir (ver abaixo).
 
@@ -174,7 +301,7 @@ Os três primeiros são escritos automaticamente pelo `/model` ao ativar um prov
 | Campo | Tipo | O que faz |
 |---|---|---|
 | `provider_id` | string | id do provider ativo (o mesmo usado no `/connect`, ex: `nvidia`, `openrouter`) |
-| `base_url` | string | Endpoint da API do provider ativo |
+| `base_url` | string | Endpoint da API do provider ativo (raiz versionada, ex.: `https://integrate.api.nvidia.com/v1` — **sem** `/chat/completions`; o Ciel normaliza e remove esse sufixo se ele vier junto) |
 | `model` | string | ID do modelo a ser usado |
 | `api_key` | string | Chave direto no arquivo — fallback manual, sem passar por `/connect` (ver abaixo) |
 | `api_key_env` | string | Nome da variável de ambiente a checar (padrão: `SECONDARY_MODEL_API_KEY`) |
