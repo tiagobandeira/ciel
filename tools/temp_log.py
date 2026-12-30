@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 from datetime import datetime
 
-TEMP_LOG       = Path(__file__).parent / "tools" / "temp" / "temp-log.md"
+TEMP_LOG       = Path(__file__).parent / "temp" / "temp-log.md"
 PROMOTE_AFTER  = 5  # usos antes de sugerir promoção
 
 
